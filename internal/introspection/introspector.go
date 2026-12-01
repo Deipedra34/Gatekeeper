@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/ratelimiter/store"
 )
@@ -35,6 +37,10 @@ type Introspector struct {
 	store  store.Store
 	ns     string
 	now    func() time.Time
+
+	// flights collapses concurrent calls about the same token (keyed by
+	// its hash) into one.
+	flights singleflight.Group
 }
 
 // Option customises an Introspector.
@@ -80,7 +86,8 @@ func (in *Introspector) Client() *Client { return in.client }
 func (in *Introspector) Close() { in.client.Close() }
 
 // Introspect returns what is known about token: a fresh cached result,
-// or the endpoint's answer, which is then cached. An error wraps
+// or the endpoint's answer, which is then cached. Concurrent requests
+// with the same uncached token share one call. An error wraps
 // ErrUnavailable: the endpoint couldn't answer, so the token's validity
 // is unknown.
 func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, error) {
@@ -96,16 +103,32 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 		}
 	}
 
-	body, err := in.client.Call(ctx, token)
+	v, err, _ := in.flights.Do(key, func() (any, error) {
+		return in.ask(ctx, token, key, prev)
+	})
 	if err != nil {
 		return Outcome{}, err
+	}
+	return Outcome{Response: v.(*Response), Source: SourceEndpoint}, nil
+}
+
+// ask calls the endpoint about token and caches the answer. However many
+// requests are waiting on the same token, it runs once for all of them
+// (see Introspect): on a context that keeps the first one's values (its
+// trace) but not its cancellation, so one client hanging up doesn't fail
+// the others. The client's own timeout still bounds it.
+func (in *Introspector) ask(ctx context.Context, token, key string, prev cached) (*Response, error) {
+	ctx = context.WithoutCancel(ctx)
+	body, err := in.client.Call(ctx, token)
+	if err != nil {
+		return nil, err
 	}
 	r, err := Parse(body)
 	if err != nil {
-		return Outcome{}, err
+		return nil, err
 	}
 	in.remember(ctx, key, prev, body, r)
-	return Outcome{Response: r, Source: SourceEndpoint}, nil
+	return r, nil
 }
 
 // inactiveBody is what's cached for an inactive token: nothing but the
