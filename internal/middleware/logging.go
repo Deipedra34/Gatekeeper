@@ -44,7 +44,8 @@ func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // fault=<faults> when a fault was injected into it (fault=delay,abort),
 // and validation=<result> when it failed OpenAPI validation
 // (validation=rejected, or validation=report_only when it was forwarded
-// anyway). A
+// anyway), and auth=<reason> when an introspected token was refused
+// (auth=inactive, auth=insufficient_scope, ...). A
 // proxied WebSocket connection is logged once it closes, as status 101
 // with the connection's whole lifetime as its duration; a request whose
 // connection was reset by an injected fault is logged with "reset" for
@@ -76,6 +77,9 @@ func RequestLogger(logger *log.Logger) Middleware {
 			if v := notes.validation.Load(); v != nil {
 				line += " validation=" + *v
 			}
+			if a := notes.auth.Load(); a != nil {
+				line += " auth=" + *a
+			}
 			logger.Print(line)
 		})
 	}
@@ -87,6 +91,7 @@ type logNotes struct {
 	variant    atomic.Pointer[string]
 	fault      atomic.Pointer[string]
 	validation atomic.Pointer[string]
+	auth       atomic.Pointer[string]
 	reset      atomic.Bool
 }
 
@@ -115,6 +120,15 @@ func NoteFault(ctx context.Context, faults string) {
 func NoteValidation(ctx context.Context, result string) {
 	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
 		n.validation.Store(&result)
+	}
+}
+
+// NoteAuthRefusal records why an introspected token was refused, for
+// the request's log line. Without RequestLogger in the chain it does
+// nothing.
+func NoteAuthRefusal(ctx context.Context, reason string) {
+	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
+		n.auth.Store(&reason)
 	}
 }
 

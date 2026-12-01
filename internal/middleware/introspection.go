@@ -70,7 +70,11 @@ func WithAuthLog(t *accesscontrol.LogThrottle) AuthOption {
 // why (a fixed reason, never the token or what the endpoint said about
 // it beyond that), the source address, and where the answer came from.
 func logRefusal(t *accesscontrol.LogThrottle, r *http.Request, out authOutcome) {
-	if t == nil || out.method != config.AuthModeIntrospection {
+	if out.method != config.AuthModeIntrospection || out.reason == "" {
+		return
+	}
+	NoteAuthRefusal(r.Context(), out.reason)
+	if t == nil {
 		return
 	}
 	var b strings.Builder
