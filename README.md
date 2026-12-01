@@ -1121,6 +1121,273 @@ TOKEN="$header.$payload.$sig"
 
 In production, tokens come from your identity provider. Keep only the public key on the gateway for RS256, and never commit HS256 secrets or private keys.
 
+## OAuth2 token introspection
+
+A route with `auth_mode: introspection` accepts opaque OAuth2 bearer tokens: tokens Gatekeeper can't verify itself, so it asks the authorization server about each one through its [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) introspection endpoint. The token comes from `Authorization: Bearer <token>`. The request gets through only if the endpoint says the token is `active` and the token passes the scope, audience, issuer, and expiry checks. Answers are cached, keyed by a hash of the token, so a busy client costs one call per `cache_ttl`, not one per request.
+
+It's off by default. Routes with other auth modes behave exactly as before and never call the endpoint. The design is explained in [ADR 13](docs/adr/0013-oauth2-token-introspection.md).
+
+### Setting it up
+
+```yaml
+auth:
+  enabled: true
+  introspection:
+    endpoint: "https://auth.example.com/oauth2/introspect"   # https required
+    client_id: gatekeeper
+    client_secret_env: GATEKEEPER_INTROSPECTION_SECRET        # or client_secret_file
+    timeout: 2s
+
+routes:
+  - path_prefix: "/api/orders"
+    target: "http://orders:9000"
+    auth_mode: introspection
+```
+
+Gatekeeper authenticates to the endpoint with HTTP Basic (the client ID and secret, form-encoded as [RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1) requires), and posts `token` and `token_type_hint=access_token` as a form.
+
+The client secret never goes in the config file. Name an environment variable (`client_secret_env`) or a file holding it (`client_secret_file`, for Docker or Kubernetes secrets; one trailing newline is ignored). It's read at startup and on every reload, so a rotated secret is picked up by a `SIGHUP`. A missing or empty secret fails the load, and the error names the variable or file, never the value.
+
+The endpoint must be `https`. For local development against a plain-http server, set `allow_insecure_http: true`. Gatekeeper then logs a warning at every load, because tokens and the client secret cross the network unencrypted.
+
+### Scopes, audience, and issuer
+
+```yaml
+  introspection:
+    # ...
+    required_scopes: ["orders:read", "orders:write"]   # all of them
+    required_audience: gatekeeper                       # must be one of aud
+    issuer: "https://auth.example.com"                  # must equal iss
+    leeway: 30s                                         # clock skew for exp and nbf
+```
+
+A token is refused when it is inactive, past its `exp` (even if the endpoint calls it active), not yet valid by `nbf`, from another issuer, for another audience, or missing a required scope. A missing scope gets **403**; everything else gets **401**. These checks run on every request, cached answers included, so a reload that tightens them takes effect at once.
+
+### Caching and revocation
+
+```yaml
+  introspection:
+    # ...
+    cache_ttl: 30s           # default: reuse an answer for up to 30s
+    negative_cache_ttl: 5s   # default 0 (off): cache "inactive" answers too
+```
+
+- **Where:** in the storage backend the rate limiter uses, in memory or in Redis. With Redis, every instance shares the answers.
+- **Keyed by a hash:** `introspection:<endpoint id>:<sha256 of the token>`. The raw token is never stored, logged, or used as a key. The endpoint id changes when the endpoint URL or client ID does, so a reload that switches authorization servers starts with a clean cache.
+- **For how long:** the smaller of `cache_ttl` and the token's remaining lifetime. A token is never accepted from the cache after its `exp`, and an expired token is never cached.
+- **The revocation window is `cache_ttl`.** A token revoked at the authorization server keeps working for up to `cache_ttl` on a gateway that cached it. Lower `cache_ttl` for faster revocation; each step down costs more calls.
+- **Negative caching** stores just `{"active":false}` for `negative_cache_ttl`, so a client that keeps sending the same bad token costs one call per period. It doesn't help against random guesses (each one is new); the per-address limit below covers those.
+- **Concurrent requests share one call.** However many requests arrive at once with the same uncached token, the endpoint is asked once, and they all get its answer. One of those clients disconnecting doesn't cancel the call for the others.
+- If the store fails, the endpoint is asked every time: slower, never wrong.
+
+### When the authorization server is down
+
+`on_error` decides what happens when the endpoint can't answer: it's unreachable, slower than `timeout`, answers with a non-200 status or an unusable body, or its circuit breaker is open.
+
+```yaml
+  introspection:
+    # ...
+    on_error: fail_closed        # the default: 503 Service Unavailable
+    circuit_breaker:
+      failure_threshold: 5       # consecutive failures before it opens
+      open_duration: 30s         # how long it stays open before a trial call
+```
+
+```yaml
+  introspection:
+    # ...
+    on_error: stale_while_error  # keep known-good tokens working during an outage
+    max_stale: 5m
+```
+
+- **`fail_closed`** (the default) answers **503** with `Retry-After: 5`. No token is accepted without the endpoint's answer.
+- **`stale_while_error`** accepts a token the endpoint confirmed **active** within the last `max_stale`, from the cache, still subject to every check (including `exp`). A token Gatekeeper never saw, or saw inactive, is still refused.
+
+> **The trade-off.** With `stale_while_error`, a token revoked shortly before or during an outage keeps working until the outage ends or `max_stale` runs out. In exchange, users who were already signed in aren't locked out by an authorization server blip. Keep `fail_closed` where an unrevocable session for a few minutes is worse than an outage. There is no setting that accepts tokens nobody has checked.
+
+The circuit breaker stops calling an endpoint that keeps failing, so requests fail fast (or are served stale) instead of each waiting out the timeout. An "inactive" answer counts as a success: the endpoint is up, the token just isn't valid.
+
+### Identity, tiers, and forwarded claims
+
+```yaml
+  introspection:
+    # ...
+    identity_field: sub          # sub (default), client_id, or username
+    tier_claim: plan             # a response field naming the tier...
+    tier_scopes:                 # ...or a scope that grants one (first match wins)
+      - {scope: "api:premium", tier: premium}
+    forward_claims:              # response field: header sent to the backend
+      sub: X-Auth-Subject
+      scope: X-Auth-Scope
+      client_id: X-Auth-Client
+```
+
+- **Rate limiting** keys an introspected client as `introspection:<identity_field value>`, which can never share a bucket with an API key, an IP, or a JWT client. A token whose response lacks the identity field is refused (401) rather than given a shared, anonymous bucket.
+- **Tiers:** `tier_claim`, when the response has it, picks the tier. Otherwise the first `tier_scopes` entry whose scope the token carries does. A tier that isn't configured under `rate_limit.tiers`, or no match at all, means `default`: a token can't invent its own tier.
+- **Later middleware** sees the identity (method, client, tier, and scopes) through the request context.
+- **Forwarded claims** reach the backend in the headers you name. Arrays are joined with spaces, and a value with a control character, or longer than 4 KiB, is left out. **Copies of those headers the client sent are deleted on every route**, before auth runs, so a backend that trusts `X-Auth-Subject` can't be fooled through any route or credential type. Credential headers (`Authorization`, `Cookie`, the API key header), hop-by-hop headers, and forwarding headers can't be used.
+
+### Introspection on either routes
+
+With `use_in_either: true`, routes with `auth_mode: either` also accept introspected tokens. Credentials are tried in this order: an API key, a JWT, a verified client certificate, and last an introspected token, the only one that may cost a network call. If introspection is what decides, its own answer (401, 403, 429, or 503) is returned. `either` routes then don't need an `auth.jwt` section.
+
+### Introspection responses
+
+| Status | When | `WWW-Authenticate` |
+|---|---|---|
+| 401 | No bearer token | `Bearer realm="gatekeeper"` |
+| 401 | Inactive, expired, not yet valid, wrong issuer or audience, or no identity field | `Bearer realm="gatekeeper", error="invalid_token"` |
+| 403 | A required scope is missing | `Bearer realm="gatekeeper", error="insufficient_scope", scope="orders:read"` |
+| 429 | The source address is over `per_ip_rate_limit` | (`Retry-After: 1`) |
+| 503 | The endpoint can't answer, with `fail_closed` | (`Retry-After: 5`) |
+
+The bodies are just `unauthorized`, `forbidden`, `too many authentication attempts`, and `authentication temporarily unavailable`. They never say why a token was refused. The `scope` in a 403 challenge lists the scopes the gateway requires (from its config), not anything about the token.
+
+### Protecting the authorization server and the secrets
+
+- **A per-address limit on calls** (`per_ip_rate_limit`, default 10 per second with a burst of 20) bounds the introspection calls one source address can cause. Cached tokens, and requests that join a call already under way, are free, so this only bites a client sending a stream of unknown tokens. The address is the one [access control](#ip-access-control-and-auto-ban) resolved (or the connection's peer), never a header the client controls.
+- **Access control runs first**, so a blocked address never causes a call.
+- **A dedicated connection pool** (`max_idle_conns`, `max_conns`) and a per-call `timeout`, so a slow authorization server never ties up the connections to backends.
+- **Responses are capped** at `max_response_bytes` (64 KiB). Anything that isn't a JSON object with a boolean `active` counts as the endpoint failing, never as "active".
+- **Redirects** are followed only on the endpoint's own host and scheme. A redirect anywhere else fails the call, so the token and credentials never reach a host they weren't meant for.
+- **Never logged or traced:** tokens and the client secret appear in no log line, span, metric, error body, or admin response. `/admin/v1/config` shows the name of the secret's variable or file, not its value.
+- **Health checks:** on introspection routes, `GET` and `HEAD` requests for exactly `/healthz`, `/health`, `/livez`, and `/readyz` are let through without a token and without a call. Load balancer probes carry no token, and if they needed one, an authorization server outage would fail every gateway's health check. Nothing below those paths is exempt. The metrics endpoint and the admin API never reach auth at all: they're served outside the gateway.
+
+### Introspection in the pipeline
+
+The check runs where the other auth modes do: after access control, CORS, and the WebSocket handshake checks, and before rate limiting, validation, the traffic split, faults, the cache, and the backend.
+
+- **Rate limiting** sees the introspected identity and tier. A refused token costs no rate limit budget, since it never reaches the limiter. Calls to the endpoint have their own per-address limit.
+- **WebSockets:** an upgrade request is introspected once, at the handshake, and frames on the open connection never are.
+- **Request transforms and [OpenAPI validation](#openapi-request-validation)** see the forwarded claim headers, so a spec can require `X-Auth-Subject`, and a transform can use the claims.
+- **Retries, load balancing, traffic splits, fault injection, and the response cache** work as on any route. The request reaching them carries the forwarded headers, never the client's copies.
+- **Reloads:** the introspector (its connection pool, breaker state, and in-flight calls) is kept across a `SIGHUP` that leaves its settings and secret alone, and replaced when they change. Cached answers are in the store and survive either way. A broken introspection setup fails the reload and keeps the current one.
+
+### Trying introspection with the mock server
+
+The [docker-compose stack](#run-the-full-stack-with-docker-compose) protects `/api/secure` with introspection against the mock backend, which doubles as a tiny authorization server: `POST /_oauth/tokens` issues opaque tokens with whatever `sub`, `scope`, `tier`, `aud`, `iss`, `expires_in`, and `active` you ask for, `POST /_oauth/revoke` revokes one, and `/oauth/introspect` answers RFC 7662 requests about them. (Requests to the issuer go through the gateway's catch-all route, so they need the demo API key.)
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" \
+  -d '{"sub":"alice","scope":"demo:read","tier":"premium","expires_in":600}' | jq -r .access_token)
+
+curl -i http://localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN" -H "X-Auth-Subject: admin"
+```
+
+```
+HTTP/1.1 200 OK
+X-Ratelimit-Limit: 1000
+
+{"message":"hello from mock-backend","path":"/api/secure/profile",
+ "headers":{..., "X-Auth-Scope":["demo:read"], "X-Auth-Subject":["alice"], ...}}
+```
+
+The backend got `alice`, not the `admin` the client tried to slip in, and the `premium` tier's limit applies. Without a token, with a made-up one, and with one lacking the scope:
+
+```bash
+curl -i http://localhost:8080/api/secure/profile
+```
+
+```
+HTTP/1.1 401 Unauthorized
+Www-Authenticate: Bearer realm="gatekeeper"
+
+unauthorized
+```
+
+```bash
+curl -i http://localhost:8080/api/secure/profile -H "Authorization: Bearer not-a-real-token"
+```
+
+```
+HTTP/1.1 401 Unauthorized
+Www-Authenticate: Bearer realm="gatekeeper", error="invalid_token"
+
+unauthorized
+```
+
+```bash
+NOSCOPE=$(curl -s -X POST http://localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" \
+  -d '{"sub":"bob","scope":"profile"}' | jq -r .access_token)
+curl -i http://localhost:8080/api/secure/profile -H "Authorization: Bearer $NOSCOPE"
+```
+
+```
+HTTP/1.1 403 Forbidden
+Www-Authenticate: Bearer realm="gatekeeper", error="insufficient_scope", scope="demo:read"
+
+forbidden
+```
+
+Revoke a token and it keeps working until the cached answer runs out (`cache_ttl`, 30 seconds here):
+
+```bash
+curl -s -X POST http://localhost:8080/_oauth/revoke -H "X-API-Key: demo-free-key" -d "{\"token\":\"$TOKEN\"}"
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN"   # 200, then 401 after 30s
+```
+
+To simulate an authorization server outage, `POST /_admin/fail` on the mock backend makes every request to it fail, introspection included (`POST /_admin/recover` undoes it). Since the mock is the backend too, requests that get through still fail at the backend, but the gateway's logs and metrics show which were answered from the cache.
+
+### Introspection metrics, logs, and traces
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gatekeeper_introspection_calls_total` | `result`: `active`, `inactive`, `error` | Calls made to the endpoint |
+| `gatekeeper_introspection_cache_total` | `result`: `hit`, `negative_hit`, `miss`, `stale` | Token lookups, by where the answer came from |
+| `gatekeeper_introspection_duration_seconds` | | Call latency (histogram) |
+| `gatekeeper_introspection_circuit_breaker_state` | | 0 closed, 1 open, 2 half-open (only while an endpoint is configured) |
+| `gatekeeper_introspection_rate_limited_total` | | Tokens not introspected because of `per_ip_rate_limit` |
+| `gatekeeper_auth_requests_total` | `method="introspection"`, `result` | Auth decisions on introspection routes (health checks let through aren't counted) |
+
+Refused tokens are logged at a limited rate (a burst of 10, then one a second), with a fixed reason and never the token:
+
+```
+auth: introspection: refused GET "/api/secure/profile" reason=insufficient_scope source=127.0.0.1 cache=miss request_id=c7044929-0723-455e-82c1-1acba418923e
+```
+
+The request's own log line ends with the reason: `GET /api/secure/profile 403 1.0ms 127.0.0.1:58566 auth=insufficient_scope`. Reasons are `missing_token`, `inactive`, `expired`, `not_yet_valid`, `wrong_issuer`, `wrong_audience`, `insufficient_scope`, `no_identity`, `endpoint_error`, and `rate_limited`.
+
+With [tracing](#distributed-tracing) on, the `auth` span carries `gatekeeper.auth.method=introspection` and `gatekeeper.auth.result` (`success`, `failure`, or `skipped` for a health check), plus `gatekeeper.introspection.cache` and, on a refusal, `gatekeeper.auth.reason`. Each call to the endpoint gets an `auth.introspection` client span with the endpoint's host and `gatekeeper.introspection.result`. Neither the token nor its hash is ever recorded. The [Grafana dashboard](#grafana-dashboard) has a **Token introspection** row.
+
+### Introspection endpoint
+
+With the [admin API](#admin-api) enabled, `GET /admin/v1/introspection` shows the endpoint and its health, the settings in force, and counts since the gateway started (they survive reloads):
+
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9090/admin/v1/introspection
+```
+
+```json
+{
+  "configured": true,
+  "endpoint": {
+    "url": "http://mock-backend:9000/oauth/introspect",
+    "host": "mock-backend:9000",
+    "insecure_http": true,
+    "client_id": "gatekeeper",
+    "circuit_breaker_state": "closed",
+    "healthy": true
+  },
+  "settings": {
+    "timeout": "2s", "required_scopes": ["demo:read"], "required_audience": "", "issuer": "",
+    "identity_field": "sub", "cache_ttl": "30s", "negative_cache_ttl": "5s",
+    "on_error": "fail_closed", "max_stale": "5m0s", "use_in_either": false,
+    "forwarded_headers": ["X-Auth-Scope", "X-Auth-Subject"],
+    "per_ip_rate_limit": {"requests_per_second": 10, "burst": 20}
+  },
+  "stats": {
+    "calls": {"active": 2, "inactive": 1, "error": 0},
+    "cache": {"hit": 1, "negative_hit": 0, "miss": 3, "stale": 0, "hit_ratio": 0.25},
+    "rate_limited": 0,
+    "circuit_breaker_refused": 0,
+    "last_success_at": "2026-12-01T17:22:00.066336Z",
+    "last_error_at": null
+  }
+}
+```
+
+Without an endpoint configured, it answers `{"configured": false}`. Counts are per instance; the metrics above are the place to see them across a fleet.
+
 ## IP access control and auto-ban
 
 Gatekeeper can decide which client addresses may use it at all, before any other work is done on a request. Lists of single IPv4/IPv6 addresses and CIDR ranges can be set for the whole gateway and overridden per route, and an address that keeps misbehaving can be banned for a while, automatically or from the admin API.
