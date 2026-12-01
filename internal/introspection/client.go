@@ -41,6 +41,7 @@ type Client struct {
 	clientID string
 	secret   string
 	timeout  time.Duration
+	maxBytes int64
 	http     *http.Client
 }
 
@@ -71,6 +72,7 @@ func NewClient(cfg config.IntrospectionConfig, secret string) (*Client, error) {
 		clientID: cfg.ClientID,
 		secret:   secret,
 		timeout:  cfg.Timeout.Duration,
+		maxBytes: cfg.MaxResponseBytes,
 		http:     &http.Client{Transport: transport},
 	}, nil
 }
@@ -113,9 +115,14 @@ func (c *Client) Call(ctx context.Context, token string) ([]byte, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, unavailable("endpoint answered %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	// At most maxBytes: a misbehaving endpoint can't make the gateway
+	// buffer an unbounded response per request.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBytes+1))
 	if err != nil {
 		return nil, unavailable("reading the response failed: %s", errorClass(err))
+	}
+	if int64(len(body)) > c.maxBytes {
+		return nil, unavailable("response larger than %d bytes", c.maxBytes)
 	}
 	return body, nil
 }
