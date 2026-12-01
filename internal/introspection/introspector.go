@@ -9,6 +9,7 @@ import (
 
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/ratelimiter"
 	"gatekeeper/internal/ratelimiter/store"
 )
@@ -57,6 +58,8 @@ type Introspector struct {
 	// the authorization server from this instance.
 	perIP      ratelimiter.Limiter
 	perIPStore *store.MemoryStore
+
+	metrics *metrics.Metrics
 }
 
 // ErrRateLimited means the token wasn't introspected because its source
@@ -69,6 +72,11 @@ var ErrCircuitOpen = unavailable("circuit breaker open")
 
 // Option customises an Introspector.
 type Option func(*Introspector)
+
+// WithMetrics counts calls, cache lookups, and their latency in m.
+func WithMetrics(m *metrics.Metrics) Option {
+	return func(in *Introspector) { in.metrics = m }
+}
 
 // WithClock replaces time.Now, for tests.
 func WithClock(now func() time.Time) Option {
@@ -149,11 +157,15 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 			if !e.Active {
 				source = SourceNegativeCache
 			}
+			in.countLookup(source)
 			return Outcome{Response: r, Source: source}, nil
 		}
 	}
 
 	if !in.allow(ctx, source) {
+		if in.metrics != nil {
+			in.metrics.IntrospectionRateLimited.Inc()
+		}
 		return Outcome{}, ErrRateLimited
 	}
 	v, err, _ := in.flights.Do(key, func() (any, error) {
@@ -161,11 +173,38 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 	})
 	if err != nil {
 		if r := in.stale(prev); r != nil {
+			in.countLookup(SourceStale)
 			return Outcome{Response: r, Source: SourceStale}, nil
 		}
+		in.countLookup(SourceEndpoint)
 		return Outcome{}, err
 	}
+	in.countLookup(SourceEndpoint)
 	return Outcome{Response: v.(*Response), Source: SourceEndpoint}, nil
+}
+
+// countLookup counts a lookup answered from source.
+func (in *Introspector) countLookup(source string) {
+	if in.metrics != nil {
+		in.metrics.IntrospectionCache.WithLabelValues(source).Inc()
+	}
+}
+
+// countCall counts a call to the endpoint that took took and got r (nil
+// on failure).
+func (in *Introspector) countCall(r *Response, took time.Duration) {
+	if in.metrics == nil {
+		return
+	}
+	result := "error"
+	switch {
+	case r != nil && r.Active:
+		result = "active"
+	case r != nil:
+		result = "inactive"
+	}
+	in.metrics.IntrospectionCalls.WithLabelValues(result).Inc()
+	in.metrics.IntrospectionDuration.Observe(took.Seconds())
 }
 
 // allow spends one of source's introspection calls. A limiter error lets
@@ -211,12 +250,14 @@ func (in *Introspector) ask(ctx context.Context, token, key string, prev cached)
 	if !in.breaker.Allow() {
 		return nil, ErrCircuitOpen
 	}
+	start := in.now()
 	body, err := in.client.Call(ctx, token)
 	var r *Response
 	if err == nil {
 		r, err = Parse(body)
 	}
 	in.breaker.Report(err == nil)
+	in.countCall(r, in.now().Sub(start))
 	if err != nil {
 		return nil, err
 	}

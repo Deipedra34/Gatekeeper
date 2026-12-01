@@ -192,7 +192,61 @@ type Metrics struct {
 	// route's spec took, reading its body included, by route.
 	ValidationDuration *prometheus.HistogramVec
 
+	// IntrospectionCalls counts calls to the token introspection
+	// endpoint, by result: "active", "inactive", or "error" (no usable
+	// answer: unreachable, timed out, a non-200, or a malformed body).
+	// Calls the circuit breaker refused aren't made, so aren't counted.
+	IntrospectionCalls *prometheus.CounterVec
+
+	// IntrospectionCache counts tokens looked up, by result: "hit" and
+	// "negative_hit" (answered from the cache, active or inactive),
+	// "miss" (the endpoint was asked, or a call already under way was
+	// joined), and "stale" (the endpoint couldn't answer, and
+	// stale_while_error accepted an older result).
+	IntrospectionCache *prometheus.CounterVec
+
+	// IntrospectionDuration is how long introspection calls took.
+	IntrospectionDuration prometheus.Histogram
+
+	// IntrospectionRateLimited counts tokens not introspected because
+	// their source address was over per_ip_rate_limit.
+	IntrospectionRateLimited prometheus.Counter
+
+	introspectionBreaker *introspectionBreakerCollector
+
 	backends *backendCollector
+}
+
+// introspectionBreakerCollector reports the introspection endpoint's
+// circuit breaker state at scrape time.
+type introspectionBreakerCollector struct {
+	desc   *prometheus.Desc
+	source atomic.Pointer[func() (int, bool)]
+}
+
+func (c *introspectionBreakerCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *introspectionBreakerCollector) Collect(ch chan<- prometheus.Metric) {
+	src := c.source.Load()
+	if src == nil {
+		return
+	}
+	if state, ok := (*src)(); ok {
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(state))
+	}
+}
+
+// SetIntrospectionBreakerSource tells /metrics where to read the
+// introspection circuit breaker's state; src returns false while no
+// endpoint is configured, and the gauge is then left out.
+func (m *Metrics) SetIntrospectionBreakerSource(src func() (int, bool)) {
+	m.introspectionBreaker.source.Store(&src)
+}
+
+// IntrospectionBreakerCollector is the collector behind
+// gatekeeper_introspection_circuit_breaker_state, exposed for tests.
+func (m *Metrics) IntrospectionBreakerCollector() prometheus.Collector {
+	return m.introspectionBreaker
 }
 
 // FaultRoute is how many fault rules are in force on a route.
@@ -590,6 +644,27 @@ func New() *Metrics {
 			Help:    "Time spent checking requests against a route's OpenAPI spec, reading the body included, by route.",
 			Buckets: []float64{0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25},
 		}, []string{"route"}),
+		IntrospectionCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_introspection_calls_total",
+			Help: "Total number of calls to the token introspection endpoint, by result (active, inactive, error).",
+		}, []string{"result"}),
+		IntrospectionCache: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_introspection_cache_total",
+			Help: "Total number of introspected token lookups, by result (hit, negative_hit, miss, stale).",
+		}, []string{"result"}),
+		IntrospectionDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "gatekeeper_introspection_duration_seconds",
+			Help:    "Latency of calls to the token introspection endpoint.",
+			Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+		}),
+		IntrospectionRateLimited: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gatekeeper_introspection_rate_limited_total",
+			Help: "Total number of tokens not introspected because their source address was over the per-IP introspection limit.",
+		}),
+		introspectionBreaker: &introspectionBreakerCollector{
+			desc: prometheus.NewDesc("gatekeeper_introspection_circuit_breaker_state",
+				"Introspection endpoint circuit breaker state: 0=closed, 1=open, 2=half-open.", nil, nil),
+		},
 		activeBans: &activeBansCollector{
 			desc: prometheus.NewDesc("gatekeeper_access_control_active_bans",
 				"Number of client addresses currently banned, across every instance sharing the store.", nil, nil),
@@ -643,6 +718,11 @@ func New() *Metrics {
 		m.ValidationRejected,
 		m.ValidationReportOnly,
 		m.ValidationDuration,
+		m.IntrospectionCalls,
+		m.IntrospectionCache,
+		m.IntrospectionDuration,
+		m.IntrospectionRateLimited,
+		m.introspectionBreaker,
 		m.backends,
 		prometheus.NewGoCollector(),
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),

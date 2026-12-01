@@ -46,11 +46,21 @@ func (g *Gateway) buildIntrospector(cfg *config.Config) (in *introspector, fresh
 	if cur := g.introspector.Load(); cur != nil && cur.key == key {
 		return cur, false, nil
 	}
-	built, err := introspection.New(ic, g.store)
+	built, err := introspection.New(ic, g.store, introspection.WithMetrics(g.metrics))
 	if err != nil {
 		return nil, false, err
 	}
 	return &introspector{in: built, key: key}, true, nil
+}
+
+// introspectionBreakerState is the /metrics source for the endpoint's
+// circuit breaker state; false without an endpoint configured.
+func (g *Gateway) introspectionBreakerState() (int, bool) {
+	in := g.Introspector()
+	if in == nil {
+		return 0, false
+	}
+	return int(in.BreakerState()), true
 }
 
 // installIntrospector makes in live, retiring the one it replaces once

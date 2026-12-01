@@ -146,6 +146,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		m.SetActiveBansSource(g.activeBans)
 		m.SetVariantWeightSource(g.variantWeights)
 		m.SetFaultSource(g.faultRoutes)
+		m.SetIntrospectionBreakerSource(g.introspectionBreakerState)
 	}
 	for _, opt := range opts {
 		opt(g)
