@@ -194,10 +194,15 @@ cors:
 #   auth_mode: jwt      - a JWT in "Authorization: Bearer <token>";
 #                          requires the auth.jwt block above.
 #   auth_mode: either   - a valid API key, a valid JWT, or a verified
-#                          client certificate.
+#                          client certificate (or, with
+#                          auth.introspection.use_in_either, an
+#                          introspected token).
 #   auth_mode: mtls     - a client certificate verified during the TLS
 #                          handshake (needs tls.client_auth
 #                          verify_if_given or require_and_verify).
+#   auth_mode: introspection - an opaque OAuth2 token in "Authorization:
+#                          Bearer <token>", checked with the
+#                          auth.introspection endpoint above.
 #
 # A route with an https:// target can trust a private CA, present a
 # client certificate (mTLS to the backend), or override the server name:
