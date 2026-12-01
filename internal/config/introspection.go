@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -221,6 +222,41 @@ func pathErr(err error) error {
 	return err
 }
 
+// validateEndpoint checks Endpoint is an absolute https URL (http only
+// with AllowInsecureHTTP) with a host, and no credentials or fragment in
+// it: the client authenticates with Basic auth, never the URL.
+func (i IntrospectionConfig) validateEndpoint() error {
+	u, err := url.Parse(i.Endpoint)
+	if err != nil {
+		return fmt.Errorf("auth.introspection.endpoint is not a valid URL: %w", err)
+	}
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && i.AllowInsecureHTTP:
+	case u.Scheme == "http":
+		return fmt.Errorf("auth.introspection.endpoint must use https: tokens and the client secret would cross the network in plain text (set allow_insecure_http: true for local development only)")
+	default:
+		return fmt.Errorf("auth.introspection.endpoint must be an https URL, got scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("auth.introspection.endpoint must include a host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("auth.introspection.endpoint must not carry credentials; use client_id and client_secret_env or client_secret_file")
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("auth.introspection.endpoint must not have a fragment")
+	}
+	return nil
+}
+
+// Insecure reports whether the endpoint is plain http, which
+// AllowInsecureHTTP permits for local development.
+func (i IntrospectionConfig) Insecure() bool {
+	u, err := url.Parse(i.Endpoint)
+	return err == nil && u.Scheme == "http"
+}
+
 // Configured reports whether an introspection endpoint is set up.
 func (i IntrospectionConfig) Configured() bool { return i.Endpoint != "" }
 
@@ -279,6 +315,9 @@ func (i IntrospectionConfig) validate(required bool, tiers map[string]TierLimit)
 			return fmt.Errorf("auth.introspection.endpoint is required when a route uses auth_mode introspection (or either, with use_in_either)")
 		}
 		return nil
+	}
+	if err := i.validateEndpoint(); err != nil {
+		return err
 	}
 	if i.ClientID == "" {
 		return fmt.Errorf("auth.introspection.client_id is required")
