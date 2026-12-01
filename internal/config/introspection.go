@@ -1,7 +1,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -169,6 +173,54 @@ type IntrospectionRateLimit struct {
 	Burst             int64   `yaml:"burst"`
 }
 
+// maxSecretFileBytes bounds a client_secret_file.
+const maxSecretFileBytes = 4096
+
+// ClientSecret returns the client secret, read from ClientSecretEnv or
+// ClientSecretFile — whichever is set — at the time of the call, so a
+// reload picks up a rotated secret. Errors name the variable or file,
+// never the secret.
+func (i IntrospectionConfig) ClientSecret() (string, error) {
+	switch {
+	case i.ClientSecretEnv != "" && i.ClientSecretFile != "":
+		return "", fmt.Errorf("auth.introspection: set only one of client_secret_env and client_secret_file")
+	case i.ClientSecretEnv != "":
+		secret := os.Getenv(i.ClientSecretEnv)
+		if secret == "" {
+			return "", fmt.Errorf("auth.introspection: environment variable %s named by client_secret_env is empty or unset", i.ClientSecretEnv)
+		}
+		return secret, nil
+	case i.ClientSecretFile != "":
+		info, err := os.Stat(i.ClientSecretFile)
+		if err != nil {
+			return "", fmt.Errorf("auth.introspection: client_secret_file %s: %w", i.ClientSecretFile, pathErr(err))
+		}
+		if info.Size() > maxSecretFileBytes {
+			return "", fmt.Errorf("auth.introspection: client_secret_file %s is larger than %d bytes", i.ClientSecretFile, maxSecretFileBytes)
+		}
+		raw, err := os.ReadFile(i.ClientSecretFile)
+		if err != nil {
+			return "", fmt.Errorf("auth.introspection: client_secret_file %s: %w", i.ClientSecretFile, pathErr(err))
+		}
+		secret := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+		if secret == "" {
+			return "", fmt.Errorf("auth.introspection: client_secret_file %s is empty", i.ClientSecretFile)
+		}
+		return secret, nil
+	}
+	return "", fmt.Errorf("auth.introspection: client_secret_env or client_secret_file is required; the secret itself never goes in the config")
+}
+
+// pathErr strips the path from a *fs.PathError, which the caller names
+// already.
+func pathErr(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
 // Configured reports whether an introspection endpoint is set up.
 func (i IntrospectionConfig) Configured() bool { return i.Endpoint != "" }
 
@@ -230,6 +282,9 @@ func (i IntrospectionConfig) validate(required bool, tiers map[string]TierLimit)
 	}
 	if i.ClientID == "" {
 		return fmt.Errorf("auth.introspection.client_id is required")
+	}
+	if _, err := i.ClientSecret(); err != nil {
+		return err
 	}
 	switch i.IdentityField {
 	case IntrospectionIdentitySub, IntrospectionIdentityClientID, IntrospectionIdentityUsername:
