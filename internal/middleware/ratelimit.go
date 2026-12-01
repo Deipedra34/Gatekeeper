@@ -38,7 +38,9 @@ const apiKeyHeader = "X-API-Key"
 // claim — or "default" if there's no tier claim or it names a tier that
 // isn't configured. Scope and cfg.Clients don't apply to JWT clients.
 // A request authenticated by client certificate works the same way,
-// keyed "mtls:<identity>" with the tier its CN/OU maps to.
+// keyed "mtls:<identity>" with the tier its CN/OU maps to, and so does
+// one with an introspected token: "introspection:<identity_field>", with
+// the tier its tier_claim or tier_scopes give it.
 //
 // If the limiter itself errors, say because the store is briefly
 // unreachable, the request is let through anyway and a warning gets
@@ -69,7 +71,8 @@ func RateLimit(cfg config.RateLimitConfig, limiters map[string]ratelimiter.Limit
 			if cfg.Scope == "api_key" {
 				label = APIKeyFingerprint(client)
 			}
-			if id, ok := IdentityFrom(r.Context()); ok && (id.Method == config.AuthModeJWT || id.Method == config.AuthModeMTLS) {
+			if id, ok := IdentityFrom(r.Context()); ok && id.Client != "" &&
+				(id.Method == config.AuthModeJWT || id.Method == config.AuthModeMTLS || id.Method == config.AuthModeIntrospection) {
 				client = id.Method + ":" + id.Client
 				label = client
 				tier = claimedTier(id.Tier, limiters)
