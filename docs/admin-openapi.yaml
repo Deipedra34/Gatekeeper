@@ -586,6 +586,29 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/TooManyAuthFailures" }
 
+  /admin/v1/introspection:
+    get:
+      tags: [read]
+      summary: Token introspection endpoint health and cache stats
+      description: |
+        Whether OAuth2 token introspection is configured; if it is, the
+        endpoint (URL, host, client ID, whether it's plain http), its
+        circuit breaker state, the settings in force, and counts since
+        the gateway started, which survive reloads: calls by result,
+        cache lookups by result, tokens refused by the per-IP limit, and
+        when the endpoint last answered and last failed. No token, token
+        hash, or client secret is ever shown.
+      operationId: getIntrospection
+      responses:
+        "200":
+          description: The introspection status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Introspection" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyAuthFailures" }
+
   /admin/v1/validation:
     get:
       tags: [read]
@@ -1162,3 +1185,59 @@ components:
           description: Every reason a request can be invalid, in order of precedence
           items: { type: string }
           example: [unknown_operation, content_type, body_too_large, parameter, body, timeout, internal]
+
+    Introspection:
+      type: object
+      required: [configured]
+      properties:
+        configured: { type: boolean, description: "False when auth.introspection has no endpoint; nothing else is then returned" }
+        endpoint:
+          type: object
+          properties:
+            url: { type: string, example: "https://auth.example.com/oauth2/introspect" }
+            host: { type: string }
+            insecure_http: { type: boolean, description: "The endpoint is plain http (allow_insecure_http)" }
+            client_id: { type: string }
+            circuit_breaker_state: { type: string, enum: [closed, open, half-open] }
+            healthy: { type: boolean, description: "The circuit breaker is closed" }
+        settings:
+          type: object
+          properties:
+            timeout: { type: string, example: 2s }
+            required_scopes: { type: array, items: { type: string } }
+            required_audience: { type: string }
+            issuer: { type: string }
+            identity_field: { type: string, enum: [sub, client_id, username] }
+            cache_ttl: { type: string, example: 30s }
+            negative_cache_ttl: { type: string }
+            on_error: { type: string, enum: [fail_closed, stale_while_error] }
+            max_stale: { type: string }
+            use_in_either: { type: boolean }
+            forwarded_headers: { type: array, items: { type: string } }
+            per_ip_rate_limit:
+              type: object
+              properties:
+                requests_per_second: { type: number }
+                burst: { type: integer }
+        stats:
+          type: object
+          properties:
+            calls:
+              type: object
+              properties:
+                active: { type: integer }
+                inactive: { type: integer }
+                error: { type: integer }
+            cache:
+              type: object
+              properties:
+                hit: { type: integer }
+                negative_hit: { type: integer }
+                miss: { type: integer }
+                stale: { type: integer }
+                hit_ratio: { type: number }
+            rate_limited: { type: integer }
+            circuit_breaker_refused: { type: integer }
+            last_success_at: { type: [string, "null"], format: date-time }
+            last_error_at: { type: [string, "null"], format: date-time }
+            last_error: { type: string, example: "request failed: timeout" }
