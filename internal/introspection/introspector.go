@@ -6,6 +6,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/ratelimiter/store"
 )
@@ -41,7 +42,14 @@ type Introspector struct {
 	// flights collapses concurrent calls about the same token (keyed by
 	// its hash) into one.
 	flights singleflight.Group
+
+	// breaker stops calling an endpoint that keeps failing, for a while.
+	breaker *circuitbreaker.CircuitBreaker
 }
+
+// ErrCircuitOpen wraps ErrUnavailable: the endpoint wasn't asked,
+// because its circuit breaker is open after repeated failures.
+var ErrCircuitOpen = unavailable("circuit breaker open")
 
 // Option customises an Introspector.
 type Option func(*Introspector)
@@ -69,6 +77,13 @@ func New(cfg config.IntrospectionConfig, st store.Store, opts ...Option) (*Intro
 		store:  st,
 		ns:     namespace(cfg.Endpoint, cfg.ClientID),
 		now:    time.Now,
+		breaker: circuitbreaker.New(circuitbreaker.Config{
+			FailureThreshold:    cfg.CircuitBreaker.FailureThreshold,
+			OpenDuration:        cfg.CircuitBreaker.OpenDuration.Duration,
+			HalfOpenMaxRequests: 1,
+			SuccessesToClose:    1,
+			FailuresToReopen:    1,
+		}, nil, ""),
 	}
 	for _, opt := range opts {
 		opt(in)
@@ -81,6 +96,9 @@ func (in *Introspector) Config() config.IntrospectionConfig { return in.cfg }
 
 // Client returns the endpoint client.
 func (in *Introspector) Client() *Client { return in.client }
+
+// BreakerState is the endpoint circuit breaker's state.
+func (in *Introspector) BreakerState() circuitbreaker.State { return in.breaker.State() }
 
 // Close releases the endpoint client's connections.
 func (in *Introspector) Close() { in.client.Close() }
@@ -117,13 +135,21 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 // (see Introspect): on a context that keeps the first one's values (its
 // trace) but not its cancellation, so one client hanging up doesn't fail
 // the others. The client's own timeout still bounds it.
+//
+// While the circuit breaker is open the endpoint isn't called at all.
+// Any answer — "inactive" included — counts as a success for it; only
+// failing to get one counts against it.
 func (in *Introspector) ask(ctx context.Context, token, key string, prev cached) (*Response, error) {
 	ctx = context.WithoutCancel(ctx)
-	body, err := in.client.Call(ctx, token)
-	if err != nil {
-		return nil, err
+	if !in.breaker.Allow() {
+		return nil, ErrCircuitOpen
 	}
-	r, err := Parse(body)
+	body, err := in.client.Call(ctx, token)
+	var r *Response
+	if err == nil {
+		r, err = Parse(body)
+	}
+	in.breaker.Report(err == nil)
 	if err != nil {
 		return nil, err
 	}
