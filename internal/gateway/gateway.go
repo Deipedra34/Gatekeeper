@@ -21,6 +21,7 @@ import (
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
+	"gatekeeper/internal/introspection"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/middleware"
@@ -96,6 +97,9 @@ type Gateway struct {
 	// without an endpoint configured. It's kept across reloads that leave
 	// its settings alone.
 	introspector atomic.Pointer[introspector]
+	// introspectionStats are the introspector's counts, kept across
+	// reloads that replace it.
+	introspectionStats *introspection.Stats
 
 	// tracer is the tracing pipeline the current request pipeline uses.
 	// It's rebuilt on Reload only when the tracing section changed.
@@ -143,6 +147,8 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		validationLog:   accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 		validationStats: validation.NewStatsRegistry(),
 		authLog:         accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
+
+		introspectionStats: introspection.NewStats(),
 	}
 	g.splits = split.NewRegistry(split.WithEvents(g.onSplitEvent))
 	g.faults = fault.NewRegistry(fault.WithEvents(g.onFaultEvent))

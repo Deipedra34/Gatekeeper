@@ -62,6 +62,7 @@ type Introspector struct {
 	perIPStore *store.MemoryStore
 
 	metrics *metrics.Metrics
+	stats   *Stats
 }
 
 // ErrRateLimited means the token wasn't introspected because its source
@@ -79,6 +80,16 @@ type Option func(*Introspector)
 func WithMetrics(m *metrics.Metrics) Option {
 	return func(in *Introspector) { in.metrics = m }
 }
+
+// WithStats counts into s, which may outlive this introspector (the
+// gateway keeps one across reloads). Without it, the introspector keeps
+// stats of its own.
+func WithStats(s *Stats) Option {
+	return func(in *Introspector) { in.stats = s }
+}
+
+// Stats returns the introspector's counts.
+func (in *Introspector) Stats() *Stats { return in.stats }
 
 // WithClock replaces time.Now, for tests.
 func WithClock(now func() time.Time) Option {
@@ -121,6 +132,9 @@ func New(cfg config.IntrospectionConfig, st store.Store, opts ...Option) (*Intro
 	}
 	for _, opt := range opts {
 		opt(in)
+	}
+	if in.stats == nil {
+		in.stats = NewStats()
 	}
 	return in, nil
 }
@@ -165,6 +179,7 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 	}
 
 	if !in.allow(ctx, source) {
+		in.stats.rateLimited.Add(1)
 		if in.metrics != nil {
 			in.metrics.IntrospectionRateLimited.Inc()
 		}
@@ -201,6 +216,7 @@ func traceCall(span trace.Span, r *Response) {
 
 // countLookup counts a lookup answered from source.
 func (in *Introspector) countLookup(source string) {
+	in.stats.lookup(source)
 	if in.metrics != nil {
 		in.metrics.IntrospectionCache.WithLabelValues(source).Inc()
 	}
@@ -264,6 +280,7 @@ func (in *Introspector) stale(prev cached) *Response {
 func (in *Introspector) ask(ctx context.Context, token, key string, prev cached) (*Response, error) {
 	ctx = context.WithoutCancel(ctx)
 	if !in.breaker.Allow() {
+		in.stats.breakerRefused.Add(1)
 		return nil, ErrCircuitOpen
 	}
 	start := in.now()
@@ -275,6 +292,7 @@ func (in *Introspector) ask(ctx context.Context, token, key string, prev cached)
 		r, err = Parse(body)
 	}
 	in.breaker.Report(err == nil)
+	in.stats.call(r, err, in.now())
 	in.countCall(r, in.now().Sub(start))
 	traceCall(span, r)
 	if err != nil {

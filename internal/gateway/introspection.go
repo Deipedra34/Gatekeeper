@@ -46,7 +46,7 @@ func (g *Gateway) buildIntrospector(cfg *config.Config) (in *introspector, fresh
 	if cur := g.introspector.Load(); cur != nil && cur.key == key {
 		return cur, false, nil
 	}
-	built, err := introspection.New(ic, g.store, introspection.WithMetrics(g.metrics))
+	built, err := introspection.New(ic, g.store, introspection.WithMetrics(g.metrics), introspection.WithStats(g.introspectionStats))
 	if err != nil {
 		return nil, false, err
 	}
