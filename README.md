@@ -1837,7 +1837,7 @@ HTTP/1.1 200 OK
 {"message":"hello from mock-backend","method":"POST","path":"/api/orders", ...}
 ```
 
-An invalid one doesn't. The response is the one under [Error responses](#error-responses), without `request_id`, since the demo config leaves [request IDs](#request-ids) off:
+An invalid one doesn't. The response is the one under [Error responses](#error-responses-1), without `request_id`, since the demo config leaves [request IDs](#request-ids) off:
 
 ```bash
 curl -i http://localhost:8080/api/orders -H "X-API-Key: demo-free-key" \
