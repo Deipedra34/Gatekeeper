@@ -2772,6 +2772,14 @@ What's covered:
   - Metrics, the `validation.result` span attribute, rate-limited log lines without values, and the request log note.
   - Startup failing on a broken spec; reloads with a changed, invalid, or deleted spec (the old one kept), the dry-run reload, unchanged specs reused, and reloads under concurrent load dropping nothing.
   - `GET /admin/v1/validation`.
+- OAuth2 token introspection (`internal/introspection`, `internal/middleware/introspection_test.go`, `internal/gateway/introspection_test.go`, `internal/admin/introspection_test.go`, `internal/config/introspection_test.go`), against fake RFC 7662 endpoints:
+  - The client: HTTP Basic credentials form-encoded and sent correctly, the form body, timeouts, non-200 answers, the response size cap, same-host redirects followed and cross-host ones refused without the token reaching the other host, and errors that never quote the token, secret, or URL.
+  - Active and inactive tokens, expired and not-yet-valid ones (with leeway), wrong issuer and audience, a missing scope answering 403 with an `insufficient_scope` challenge, malformed responses never read as active, and tokens without the identity field refused.
+  - Cache hits and misses, keys and values holding only the token's SHA-256, TTLs bounded by `exp`, revocation seen once `cache_ttl` is up, negative caching, per-endpoint namespacing, and a store outage falling back to the endpoint.
+  - Fifty concurrent requests with one token making a single call (singleflight), one client hanging up not failing the others, the circuit breaker opening (and "inactive" not counting as a failure), `fail_closed`, `stale_while_error` within and past `max_stale` and never past `exp`, and the per-address call limit, which joined calls and cached tokens don't spend.
+  - Identity by `sub`, `client_id`, or `username`; tiers from a claim or scopes; claim forwarding with client-sent copies stripped on every route and unsafe values dropped; `either` routes trying introspection last; health checks let through without a call; rate limiting by introspected identity and tier.
+  - `https` enforced, credentials in the endpoint URL refused, secrets from an env var or file (never quoted in errors), and forwarded header names validated.
+  - Through the gateway: access control blocking before any call, WebSocket handshakes introspected once, validation seeing the forwarded claims, reloads keeping or replacing the introspector (and keeping it when a reload fails), tokens absent from logs and spans, span attributes, metrics, the admin endpoint, and api_key routes unchanged.
 - A full end-to-end test (`TestGateway_EndToEnd`) that wires config → storage → limiters → the whole middleware chain → the proxy, then drives it through auth, CORS, per-tier rate limiting, and routing together, not in isolation.
 
 ## Load testing
@@ -2889,6 +2897,20 @@ BenchmarkRouter_Validation/on/POST-invalid-32   22048 ns/op    14201 B/op    126
 ```
 
 Checking query parameters costs about 10µs, and a small JSON body about 17µs, most of it in kin-openapi's decoding and schema walk. Through the router, that's about 12µs on a `GET` and 27µs on a small `POST`, next to roughly 60µs for proxying to a backend over loopback. A rejected request is answered in about a third of the time a forwarded one takes, since it never reaches the backend. Body checks scale with size, about 250 MB/s for JSON, so the 1 MiB default limit bounds a check to a few milliseconds. The nesting scan that runs first is about four times faster than that, and allocates nothing (a test checks it with `testing.AllocsPerRun`; the benchmark's long iterations pick up the runtime's own allocations, so it doesn't report them). A route without validation pays one nil check.
+
+### Token introspection
+
+[`internal/introspection/bench_test.go`](internal/introspection/bench_test.go) measures a lookup of a token already in the (memory) cache, and [`internal/middleware/introspection_bench_test.go`](internal/middleware/introspection_bench_test.go) the whole auth decision for one: the lookup, the scope and audience checks, the identity, and the forwarded claims. Same machine as the validation numbers:
+
+```
+BenchmarkIntrospect_CacheHit-32                   2988 ns/op     2014 B/op     31 allocs/op
+BenchmarkIntrospect_NegativeCacheHit-32           2729 ns/op     1598 B/op     21 allocs/op
+BenchmarkIntrospect_CacheHitParallel-32           1987 ns/op     2181 B/op     31 allocs/op
+BenchmarkPolicyAndIdentity-32                      162 ns/op       64 B/op      2 allocs/op
+BenchmarkIntrospectionAuth_CachedToken-32         9460 ns/op     8986 B/op     61 allocs/op
+```
+
+Once a token is cached, authenticating a request with it costs about 3µs for the lookup (hashing the token, reading the store, decoding the cached answer) and under 10µs for the whole decision, with no call to the authorization server. With Redis as the store, add one round trip. An uncached token costs one call to the endpoint, however many requests carry it at once.
 
 ## Architecture Decisions
 
