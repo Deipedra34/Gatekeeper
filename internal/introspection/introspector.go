@@ -1,0 +1,114 @@
+package introspection
+
+import (
+	"context"
+	"time"
+
+	"gatekeeper/internal/config"
+	"gatekeeper/internal/ratelimiter/store"
+)
+
+// Where an introspection result came from.
+const (
+	// SourceCache: a fresh cached result, no call made.
+	SourceCache = "hit"
+	// SourceEndpoint: the endpoint was asked (a cache miss).
+	SourceEndpoint = "miss"
+)
+
+// Outcome is the answer about one token.
+type Outcome struct {
+	Response *Response
+	// Source says where it came from (one of the Source constants).
+	Source string
+}
+
+// Introspector answers "is this token active, and what is it?" for the
+// auth middleware: from the cache when it can, from the endpoint when it
+// must. It's safe for concurrent use.
+type Introspector struct {
+	cfg    config.IntrospectionConfig
+	client *Client
+	store  store.Store
+	ns     string
+	now    func() time.Time
+}
+
+// Option customises an Introspector.
+type Option func(*Introspector)
+
+// WithClock replaces time.Now, for tests.
+func WithClock(now func() time.Time) Option {
+	return func(in *Introspector) { in.now = now }
+}
+
+// New builds an Introspector for cfg (defaults are applied), caching in
+// st. The client secret is read now.
+func New(cfg config.IntrospectionConfig, st store.Store, opts ...Option) (*Introspector, error) {
+	cfg = cfg.WithDefaults()
+	secret, err := cfg.ClientSecret()
+	if err != nil {
+		return nil, err
+	}
+	client, err := NewClient(cfg, secret)
+	if err != nil {
+		return nil, err
+	}
+	in := &Introspector{
+		cfg:    cfg,
+		client: client,
+		store:  st,
+		ns:     namespace(cfg.Endpoint, cfg.ClientID),
+		now:    time.Now,
+	}
+	for _, opt := range opts {
+		opt(in)
+	}
+	return in, nil
+}
+
+// Config returns the settings the introspector runs with.
+func (in *Introspector) Config() config.IntrospectionConfig { return in.cfg }
+
+// Client returns the endpoint client.
+func (in *Introspector) Client() *Client { return in.client }
+
+// Close releases the endpoint client's connections.
+func (in *Introspector) Close() { in.client.Close() }
+
+// Introspect returns what is known about token: a fresh cached result,
+// or the endpoint's answer, which is then cached. An error wraps
+// ErrUnavailable: the endpoint couldn't answer, so the token's validity
+// is unknown.
+func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, error) {
+	key := cacheKey(in.ns, tokenHash(token))
+	prev := load(ctx, in.store, key)
+	if e := prev.entry; e != nil && e.fresh(in.now()) {
+		if r, err := Parse(e.Body); err == nil {
+			return Outcome{Response: r, Source: SourceCache}, nil
+		}
+	}
+
+	body, err := in.client.Call(ctx, token)
+	if err != nil {
+		return Outcome{}, err
+	}
+	r, err := Parse(body)
+	if err != nil {
+		return Outcome{}, err
+	}
+	in.remember(ctx, key, prev, body, r)
+	return Outcome{Response: r, Source: SourceEndpoint}, nil
+}
+
+// remember caches an answer from the endpoint.
+func (in *Introspector) remember(ctx context.Context, key string, prev cached, body []byte, r *Response) {
+	if !r.Active {
+		return
+	}
+	now := in.now()
+	ttl := positiveTTL(r, now, in.cfg.CacheTTL.Duration)
+	save(ctx, in.store, key, prev, &entry{
+		Body: body, Active: true, FreshUntil: now.Add(ttl).UnixNano(), CheckedAt: now.UnixNano(),
+	}, ttl)
+}
