@@ -2,15 +2,20 @@ package middleware
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
+	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/introspection"
+	"gatekeeper/internal/tracing"
 )
 
 // Responses to requests on introspection routes that don't get through.
@@ -50,6 +55,36 @@ type AuthOption func(*authOptions)
 
 type authOptions struct {
 	introspector *introspection.Introspector
+	log          *accesscontrol.LogThrottle
+}
+
+// WithAuthLog logs refused introspected tokens through t, which rate
+// limits them. The gateway passes one long-lived throttle, so a reload
+// in the middle of a flood doesn't reset the limit. Without it, they
+// aren't logged.
+func WithAuthLog(t *accesscontrol.LogThrottle) AuthOption {
+	return func(o *authOptions) { o.log = t }
+}
+
+// logRefusal logs a refused introspected token: the method and path,
+// why (a fixed reason, never the token or what the endpoint said about
+// it beyond that), the source address, and where the answer came from.
+func logRefusal(t *accesscontrol.LogThrottle, r *http.Request, out authOutcome) {
+	if t == nil || out.method != config.AuthModeIntrospection {
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "auth: introspection: refused %s %q reason=%s source=%s", tracing.Method(r.Method), r.URL.Path, out.reason, sourceAddr(r))
+	if out.source != "" {
+		b.WriteString(" cache=" + out.source)
+	}
+	if id, ok := RequestIDFrom(r.Context()); ok {
+		b.WriteString(" request_id=" + id)
+	}
+	if sc := trace.SpanContextFromContext(r.Context()); sc.HasTraceID() {
+		b.WriteString(" trace_id=" + sc.TraceID().String())
+	}
+	t.Printf("%s", b.String())
 }
 
 // WithIntrospector has introspection routes validate bearer tokens with

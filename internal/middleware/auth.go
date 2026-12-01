@@ -249,6 +249,7 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 				span.End()
 				websocket.RecordRejectionFor(r, m, websocket.RejectAuth)
 				reportOffense(r, accesscontrol.OffenseAuthFailure)
+				logRefusal(o.log, r, out)
 				out.reject(w)
 				return
 			}

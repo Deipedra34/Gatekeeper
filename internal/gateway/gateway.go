@@ -82,6 +82,10 @@ type Gateway struct {
 	// accessLog rate limits access control log lines. It outlives
 	// reloads, so a reload mid-flood doesn't reset the limit.
 	accessLog *accesscontrol.LogThrottle
+	// authLog rate limits the log lines of refused introspected tokens,
+	// and outlives reloads too.
+	authLog *accesscontrol.LogThrottle
+
 	// validationLog does the same for the log lines of requests that
 	// fail OpenAPI validation, and validationStats keeps each route's
 	// validation counts across reloads.
@@ -138,6 +142,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 
 		validationLog:   accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 		validationStats: validation.NewStatsRegistry(),
+		authLog:         accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 	}
 	g.splits = split.NewRegistry(split.WithEvents(g.onSplitEvent))
 	g.faults = fault.NewRegistry(fault.WithEvents(g.onFaultEvent))
@@ -382,7 +387,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 			intro.in.Close()
 		}
 	}
-	var authOpts []middleware.AuthOption
+	authOpts := []middleware.AuthOption{middleware.WithAuthLog(g.authLog)}
 	if intro != nil {
 		authOpts = append(authOpts, middleware.WithIntrospector(intro.in))
 	}
