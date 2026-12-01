@@ -88,6 +88,11 @@ type Gateway struct {
 	validationLog   *accesscontrol.LogThrottle
 	validationStats *validation.StatsRegistry
 
+	// introspector validates opaque tokens for introspection routes; nil
+	// without an endpoint configured. It's kept across reloads that leave
+	// its settings alone.
+	introspector atomic.Pointer[introspector]
+
 	// tracer is the tracing pipeline the current request pipeline uses.
 	// It's rebuilt on Reload only when the tracing section changed.
 	tracer      atomic.Pointer[tracing.Provider]
@@ -165,6 +170,7 @@ func (g *Gateway) install(cfg *config.Config, b *built, tp *tracing.Provider) {
 	g.current.Store(cfg)
 	g.limiters.Store(&b.limiters)
 	g.access.Store(b.access)
+	g.installIntrospector(b.introspector)
 	g.splits.Commit(b.router.SplitRoutes())
 	g.configureFaults(cfg)
 	g.tracer.Store(tp)
@@ -180,6 +186,9 @@ func (g *Gateway) Close() {
 		r.Close()
 	}
 	g.faults.Close()
+	if in := g.introspector.Load(); in != nil {
+		in.in.Close()
+	}
 }
 
 // ServeHTTP dispatches the request to the currently active pipeline.
@@ -361,18 +370,34 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		return nil, err
 	}
 
-	auth, err := middleware.Auth(cfg.Auth, router.AuthModeFor, g.metrics)
+	intro, freshIntro, err := g.buildIntrospector(cfg)
 	if err != nil {
 		router.Discard()
 		return nil, err
 	}
+	discard := func() {
+		router.Discard()
+		if freshIntro {
+			intro.in.Close()
+		}
+	}
+	var authOpts []middleware.AuthOption
+	if intro != nil {
+		authOpts = append(authOpts, middleware.WithIntrospector(intro.in))
+	}
+	auth, err := middleware.Auth(cfg.Auth, router.AuthModeFor, g.metrics, authOpts...)
+	if err != nil {
+		discard()
+		return nil, err
+	}
+	g.logIntrospection(cfg)
 	if !cfg.Auth.Enabled && routesAcceptJWT(cfg.Routes) {
 		g.logger.Printf("auth: auth.enabled is false, so routes with auth_mode jwt or either are NOT protected")
 	}
 
 	access, err := buildAccessControl(cfg, g.store)
 	if err != nil {
-		router.Discard()
+		discard()
 		return nil, err
 	}
 	g.logAccessControl(cfg)
@@ -400,15 +425,16 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	// Outermost, so the server span covers the whole request and every
 	// stage below can start its span from it. A no-op when disabled.
 	h = tp.Handler(h, router.RouteLabelFor)
-	return &built{handler: h, router: router, limiters: limiters, access: access}, nil
+	return &built{handler: h, router: router, limiters: limiters, access: access, introspector: intro}, nil
 }
 
 // built is everything build derives from one config.
 type built struct {
-	handler  http.Handler
-	router   *proxy.Router
-	limiters map[string]ratelimiter.Limiter
-	access   *accesscontrol.Controller
+	handler      http.Handler
+	router       *proxy.Router
+	limiters     map[string]ratelimiter.Limiter
+	access       *accesscontrol.Controller
+	introspector *introspector
 }
 
 func routesAcceptJWT(routes []config.Route) bool {
