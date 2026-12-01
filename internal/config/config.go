@@ -732,6 +732,9 @@ func (c *Config) validate() error {
 	if err := c.Auth.Introspection.validate(c.Auth.Enabled && usesIntrospection, c.RateLimit.Tiers); err != nil {
 		return err
 	}
+	if err := c.validateForwardClaims(); err != nil {
+		return err
+	}
 
 	if c.Proxy.Timeout.Duration <= 0 {
 		return fmt.Errorf("proxy.timeout must be > 0")

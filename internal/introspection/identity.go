@@ -1,6 +1,11 @@
 package introspection
 
-import "gatekeeper/internal/config"
+import (
+	"net/http"
+	"sort"
+
+	"gatekeeper/internal/config"
+)
 
 // ReasonNoIdentity: the token is active but its response lacks the
 // identity_field, so there's no client to rate limit it as.
@@ -56,4 +61,46 @@ func tierOf(cfg config.IntrospectionConfig, r *Response) string {
 		}
 	}
 	return ""
+}
+
+// maxForwardedValue bounds a forwarded claim's value.
+const maxForwardedValue = 4096
+
+// ForwardHeaders are the headers forward_claims forwards claims in,
+// canonicalised: the ones a client's own copies are stripped of.
+func (in *Introspector) ForwardHeaders() []string {
+	out := make([]string, 0, len(in.cfg.ForwardClaims))
+	for _, h := range in.cfg.ForwardClaims {
+		out = append(out, http.CanonicalHeaderKey(h))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Forwarded returns the headers to forward r's claims in, per
+// forward_claims. A claim the response doesn't have is left out, and so
+// is one whose value has a control character (which could split the
+// header) or is longer than 4 KiB.
+func (in *Introspector) Forwarded(r *Response) http.Header {
+	if len(in.cfg.ForwardClaims) == 0 {
+		return nil
+	}
+	h := http.Header{}
+	for claim, header := range in.cfg.ForwardClaims {
+		v, ok := r.Field(claim)
+		if !ok || v == "" || len(v) > maxForwardedValue || hasControl(v) {
+			continue
+		}
+		h.Set(header, v)
+	}
+	return h
+}
+
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }

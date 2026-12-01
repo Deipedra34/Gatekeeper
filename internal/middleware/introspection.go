@@ -62,14 +62,25 @@ type introspectionAuth struct {
 	in     *introspection.Introspector
 	policy introspection.Policy
 	now    func() time.Time
+	// forwarded are the headers claims are forwarded in.
+	forwarded []string
 }
 
 func newIntrospectionAuth(in *introspection.Introspector) *introspectionAuth {
 	a := &introspectionAuth{in: in, now: time.Now}
 	if in != nil {
 		a.policy = introspection.PolicyFor(in.Config())
+		a.forwarded = in.ForwardHeaders()
 	}
 	return a
+}
+
+// stripForwarded removes the client's own copies of the headers claims
+// are forwarded in, so a backend that trusts them can't be fooled.
+func (a *introspectionAuth) stripForwarded(r *http.Request) {
+	for _, h := range a.forwarded {
+		r.Header.Del(h)
+	}
 }
 
 // Why a token wasn't checked at all, for logs: the endpoint couldn't
@@ -115,9 +126,10 @@ func (a *introspectionAuth) decide(r *http.Request) authOutcome {
 		return fail(introspection.ReasonNoIdentity, bearerChallenge(true))
 	}
 	return authOutcome{
-		id:     Identity{Method: config.AuthModeIntrospection, Client: id.Client, Tier: id.Tier, Scopes: id.Scopes},
-		method: config.AuthModeIntrospection,
-		ok:     true,
+		id:      Identity{Method: config.AuthModeIntrospection, Client: id.Client, Tier: id.Tier, Scopes: id.Scopes},
+		method:  config.AuthModeIntrospection,
+		ok:      true,
+		forward: a.in.Forwarded(out.Response),
 	}
 }
 

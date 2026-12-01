@@ -205,6 +205,10 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// On every route, whatever its auth mode: a header the gateway
+			// forwards claims in only ever holds what the gateway put
+			// there.
+			introspect.stripForwarded(r)
 			if id, _, ok := tryMTLS(r); ok {
 				r = withClientCertificate(r, id)
 			}
@@ -235,6 +239,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 				return
 			}
 			span.End()
+			for name, values := range out.forward {
+				r.Header[name] = values
+			}
 			next.ServeHTTP(w, withIdentity(r, out.id))
 		})
 	}, nil
@@ -249,6 +256,9 @@ type authOutcome struct {
 	// reason says why an introspected token was refused, for logs;
 	// never sent to the client.
 	reason string
+	// forward are the headers an introspected token's claims are
+	// forwarded in.
+	forward http.Header
 }
 
 func bearerChallenge(invalidToken bool) func(http.ResponseWriter) {

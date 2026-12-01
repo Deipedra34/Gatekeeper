@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -374,6 +375,42 @@ func (i IntrospectionConfig) validate(required bool, tiers map[string]TierLimit)
 		if _, ok := tiers[ts.Tier]; !ok {
 			return fmt.Errorf("auth.introspection.tier_scopes[%d].tier %q is not a configured rate_limit tier", j, ts.Tier)
 		}
+	}
+	return nil
+}
+
+// credentialHeaders carry credentials; claims are never forwarded in them.
+var credentialHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie"}
+
+// validateForwardClaims checks auth.introspection.forward_claims: each
+// claim names a response field, and each header is a valid name that a
+// transform could change too (not hop-by-hop, a forwarding header, or
+// the request ID header), isn't a credential header, and isn't used for
+// two claims.
+func (c *Config) validateForwardClaims() error {
+	seen := map[string]string{}
+	for _, claim := range sortedKeys(c.Auth.Introspection.ForwardClaims) {
+		header := c.Auth.Introspection.ForwardClaims[claim]
+		where := "auth.introspection.forward_claims." + claim
+		if claim == "" {
+			return fmt.Errorf("auth.introspection.forward_claims has an empty claim name")
+		}
+		if !validHeaderName(header) {
+			return fmt.Errorf("%s: %q is not a valid header name", where, header)
+		}
+		canon := http.CanonicalHeaderKey(header)
+		if why := c.protectedHeader("request", header); why != "" {
+			return fmt.Errorf("%s: claims can't be forwarded in %s: %s", where, canon, why)
+		}
+		for _, h := range append(credentialHeaders, http.CanonicalHeaderKey(c.Auth.Header)) {
+			if canon == h {
+				return fmt.Errorf("%s: claims can't be forwarded in %s, which carries credentials", where, canon)
+			}
+		}
+		if prev, dup := seen[canon]; dup {
+			return fmt.Errorf("%s: %s already forwards claim %s", where, canon, prev)
+		}
+		seen[canon] = claim
 	}
 	return nil
 }
