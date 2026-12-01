@@ -8,7 +8,9 @@
 // routes, rate-limit rules, client tiers, algorithm, auth, CORS settings,
 // and specs into the running gateway without dropping in-flight requests.
 // An invalid new config or spec is logged and ignored; the gateway keeps
-// running on the previous one.
+// running on the previous one. The token introspection client secret is
+// re-read from its environment variable or file too, so it can be
+// rotated without a restart.
 //
 // With tls.enabled the gateway serves HTTPS (optionally verifying client
 // certificates), and SIGHUP also reloads the server certificate and key;
