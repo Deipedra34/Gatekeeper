@@ -136,6 +136,20 @@ func TestGatewayIntrospection_EndToEnd(t *testing.T) {
 	assert.NotContains(t, h.logs.String(), "made-up")
 }
 
+func TestGatewayIntrospection_WarnsWhenAuthIsOff(t *testing.T) {
+	b := newHeaderBackend(t)
+	h := newSplitHarness(t, `
+rate_limit:
+  tiers:
+    default: {requests_per_second: 1000, burst: 1000}
+auth:
+  enabled: false
+routes:
+`+introspectedRoute(b.srv.URL))
+	assert.Contains(t, h.logs.String(), "routes with auth_mode introspection are NOT protected")
+	assert.Equal(t, http.StatusOK, h.get("/x", "10.0.0.1:1").Code, "auth off is auth off, as for every mode")
+}
+
 func TestGatewayIntrospection_BlockedAddressesNeverCauseACall(t *testing.T) {
 	t.Setenv(gwSecret, "s3cret")
 	idp := newTokenServer(t)

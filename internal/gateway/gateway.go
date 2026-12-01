@@ -406,6 +406,9 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	if !cfg.Auth.Enabled && routesAcceptJWT(cfg.Routes) {
 		g.logger.Printf("auth: auth.enabled is false, so routes with auth_mode jwt or either are NOT protected")
 	}
+	if !cfg.Auth.Enabled && routesUse(cfg.Routes, config.AuthModeIntrospection) {
+		g.logger.Printf("auth: auth.enabled is false, so routes with auth_mode introspection are NOT protected: no token is checked")
+	}
 
 	access, err := buildAccessControl(cfg, g.store)
 	if err != nil {
@@ -471,4 +474,14 @@ func buildLimiters(cfg *config.Config, st store.Store) (map[string]ratelimiter.L
 		limiters[name] = limiter
 	}
 	return limiters, nil
+}
+
+// routesUse reports whether any route has auth_mode mode.
+func routesUse(routes []config.Route, mode string) bool {
+	for _, rt := range routes {
+		if rt.EffectiveAuthMode() == mode {
+			return true
+		}
+	}
+	return false
 }
