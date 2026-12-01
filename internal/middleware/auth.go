@@ -167,7 +167,7 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 
 		case config.AuthModeIntrospection:
 			if isHealthCheck(r) {
-				return authOutcome{method: config.AuthModeIntrospection, ok: true}
+				return authOutcome{method: config.AuthModeIntrospection, ok: true, skipped: true}
 			}
 			return introspect.decide(r)
 
@@ -231,8 +231,13 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			_, span := tracing.Start(r.Context(), tracing.SpanAuth,
 				trace.WithAttributes(tracing.AttrAuthMode.String(mode)))
 			out := decide(mode, r)
-			record(out.method, out.ok)
-			span.SetAttributes(tracing.AttrAuthMethod.String(out.method), tracing.AttrAuthResult.String(result(out.ok)))
+			authResult := result(out.ok)
+			if out.skipped {
+				authResult = "skipped"
+			} else {
+				record(out.method, out.ok)
+			}
+			span.SetAttributes(tracing.AttrAuthMethod.String(out.method), tracing.AttrAuthResult.String(authResult))
 			if !out.ok {
 				tracing.Fail(span, "unauthorized")
 				span.End()
@@ -262,6 +267,10 @@ type authOutcome struct {
 	// forward are the headers an introspected token's claims are
 	// forwarded in.
 	forward http.Header
+	// skipped marks a request let through without authenticating it (a
+	// health check on an introspection route): it's neither a success
+	// nor a failure in the auth counts.
+	skipped bool
 }
 
 func bearerChallenge(invalidToken bool) func(http.ResponseWriter) {
