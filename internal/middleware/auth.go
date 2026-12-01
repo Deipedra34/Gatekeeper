@@ -166,6 +166,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			return authOutcome{id: id, method: config.AuthModeMTLS, ok: true}
 
 		case config.AuthModeIntrospection:
+			if isHealthCheck(r) {
+				return authOutcome{method: config.AuthModeIntrospection, ok: true}
+			}
 			return introspect.decide(r)
 
 		case config.AuthModeEither:

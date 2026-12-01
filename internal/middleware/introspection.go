@@ -4,10 +4,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/fault"
 	"gatekeeper/internal/introspection"
 )
 
@@ -131,6 +133,21 @@ func (a *introspectionAuth) decide(r *http.Request) authOutcome {
 		ok:      true,
 		forward: a.in.Forwarded(out.Response),
 	}
+}
+
+// isHealthCheck reports whether r is a health check an introspection
+// route lets through without a token: a GET or HEAD for exactly one of
+// the usual health check paths (/healthz, /health, /livez, /readyz).
+// Load balancer probes carry no token, and if they needed one, an
+// authorization server outage would fail every gateway's health check —
+// turning a degraded service into none. No introspection call is made
+// for them, and nothing below them is exempt. (The metrics endpoint and
+// the admin API never get this far: they're served outside the gateway.)
+func isHealthCheck(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return slices.Contains(fault.BuiltinExemptPaths, r.URL.Path) && r.URL.Path != "/_dashboard"
 }
 
 // sourceAddr is the address introspection calls are counted against:
