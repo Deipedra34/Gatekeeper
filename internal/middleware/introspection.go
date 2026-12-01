@@ -79,6 +79,11 @@ const (
 	reasonRateLimited   = "rate_limited"
 )
 
+// inEither reports whether either routes accept introspected tokens.
+func (a *introspectionAuth) inEither() bool {
+	return a.in != nil && a.in.Config().UseInEither
+}
+
 // decide authenticates r by introspecting its bearer token.
 func (a *introspectionAuth) decide(r *http.Request) authOutcome {
 	fail := func(reason string, reject func(http.ResponseWriter)) authOutcome {

@@ -82,7 +82,10 @@ func withIdentity(r *http.Request, id Identity) *http.Request {
 //
 // An mtls route requires a client certificate that crypto/tls verified
 // against tls.client_ca_file during the handshake; an either route
-// accepts, in order, a valid API key, a valid JWT, or such a certificate.
+// accepts, in order, a valid API key, a valid JWT, or such a certificate
+// — and, with auth.introspection.use_in_either, a bearer token the
+// introspection endpoint vouches for. An introspection route requires
+// the latter.
 // Whatever the route's mode — and even with auth disabled — a verified
 // client certificate's identity is attached to the request for later
 // middleware (see ClientCertificateFrom).
@@ -176,6 +179,12 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			certID, certPresented, certOK := tryMTLS(r)
 			if certOK {
 				return authOutcome{id: certID, method: config.AuthModeMTLS, ok: true}
+			}
+			// Last, being the only one that may cost a network call: an
+			// introspected token, with use_in_either. Its own refusal
+			// (401, 403, 429, or 503) then stands.
+			if presented && introspect.inEither() {
+				return introspect.decide(r)
 			}
 			method := config.AuthModeAPIKey
 			switch {
