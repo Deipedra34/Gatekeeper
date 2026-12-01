@@ -14,6 +14,9 @@ const (
 	SourceCache = "hit"
 	// SourceEndpoint: the endpoint was asked (a cache miss).
 	SourceEndpoint = "miss"
+	// SourceNegativeCache: a cached "inactive" (negative_cache_ttl), no
+	// call made.
+	SourceNegativeCache = "negative_hit"
 )
 
 // Outcome is the answer about one token.
@@ -85,7 +88,11 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 	prev := load(ctx, in.store, key)
 	if e := prev.entry; e != nil && e.fresh(in.now()) {
 		if r, err := Parse(e.Body); err == nil {
-			return Outcome{Response: r, Source: SourceCache}, nil
+			source := SourceCache
+			if !e.Active {
+				source = SourceNegativeCache
+			}
+			return Outcome{Response: r, Source: source}, nil
 		}
 	}
 
@@ -101,12 +108,22 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 	return Outcome{Response: r, Source: SourceEndpoint}, nil
 }
 
-// remember caches an answer from the endpoint.
+// inactiveBody is what's cached for an inactive token: nothing but the
+// fact (RFC 7662 says an inactive response carries nothing else of use).
+var inactiveBody = []byte(`{"active":false}`)
+
+// remember caches an answer from the endpoint. An inactive token is
+// cached only with negative_cache_ttl, and only as "inactive", so the
+// same bad token sent again and again costs one call per period.
 func (in *Introspector) remember(ctx context.Context, key string, prev cached, body []byte, r *Response) {
+	now := in.now()
 	if !r.Active {
+		ttl := in.cfg.NegativeCacheTTL.Duration
+		save(ctx, in.store, key, prev, &entry{
+			Body: inactiveBody, Active: false, FreshUntil: now.Add(ttl).UnixNano(), CheckedAt: now.UnixNano(),
+		}, ttl)
 		return
 	}
-	now := in.now()
 	ttl := positiveTTL(r, now, in.cfg.CacheTTL.Duration)
 	save(ctx, in.store, key, prev, &entry{
 		Body: body, Active: true, FreshUntil: now.Add(ttl).UnixNano(), CheckedAt: now.UnixNano(),
