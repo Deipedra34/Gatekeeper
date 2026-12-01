@@ -48,6 +48,23 @@ auth:
   api_keys:
     - "demo-free-key"
     - "demo-premium-key"
+  # Opaque bearer tokens for /api/secure, checked with the mock backend's
+  # RFC 7662 introspection endpoint. Plain http is fine on the compose
+  # network for a demo, and only for a demo: allow_insecure_http logs a
+  # warning at every load. The client secret comes from the environment
+  # (docker-compose.yml), never from this file.
+  introspection:
+    endpoint: "http://mock-backend:9000/oauth/introspect"
+    allow_insecure_http: true
+    client_id: "gatekeeper"
+    client_secret_env: "GATEKEEPER_INTROSPECTION_SECRET"
+    required_scopes: ["demo:read"]
+    tier_claim: "tier"
+    forward_claims:
+      sub: "X-Auth-Subject"
+      scope: "X-Auth-Scope"
+    cache_ttl: 30s
+    negative_cache_ttl: 5s
 
 cors:
   enabled: true
@@ -69,6 +86,14 @@ routes:
     ws_max_connections_per_client: 10
   - path_prefix: "/api/users"
     target: "http://mock-backend:9000"
+  # Needs a bearer token the mock backend issued, with the demo:read
+  # scope (see README.md, "OAuth2 token introspection"):
+  #   TOKEN=$(curl -s -X POST localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" -d '{"sub":"alice","scope":"demo:read"}' | jq -r .access_token)
+  #   curl -i localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN"
+  - path_prefix: "/api/secure"
+    target: "http://mock-backend:9000"
+    auth_mode: introspection
+    cache: {enabled: false}
   # Requests are checked against examples/openapi/orders.yaml (mounted
   # by docker-compose.yml) before they're forwarded; invalid ones get a
   # 400 with a JSON body saying which fields failed. Try:

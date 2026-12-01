@@ -12,6 +12,13 @@
 # one is rejected with 400 and a JSON list of what's wrong:
 #   curl -i "http://localhost:8080/api/orders?limit=500" -H "X-API-Key: demo-free-key"
 #
+# /api/secure takes OAuth2 bearer tokens, checked with the mock backend's
+# introspection endpoint. Get one from the mock issuer (reachable through
+# the gateway's catch-all route) and use it:
+#   TOKEN=$(curl -s -X POST http://localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" \
+#     -d '{"sub":"alice","scope":"demo:read","tier":"premium"}' | jq -r .access_token)
+#   curl -i http://localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN"
+#
 # See README.md for more.
 
 services:
@@ -32,6 +39,11 @@ services:
     restart: unless-stopped
     expose:
       - "9000"
+    environment:
+      # Credentials gatekeeper authenticates to the mock introspection
+      # endpoint with. Demo values: never reuse them anywhere real.
+      INTROSPECTION_CLIENT_ID: gatekeeper
+      INTROSPECTION_CLIENT_SECRET: ${GATEKEEPER_INTROSPECTION_SECRET:-gatekeeper-demo-secret}
 
   gatekeeper:
     build:
@@ -46,6 +58,11 @@ services:
     ports:
       # Gatekeeper is the only service reachable from the host.
       - "8080:8080"
+    environment:
+      # Read through auth.introspection.client_secret_env, so the secret
+      # stays out of the config file. Override it by exporting
+      # GATEKEEPER_INTROSPECTION_SECRET before docker-compose up.
+      GATEKEEPER_INTROSPECTION_SECRET: ${GATEKEEPER_INTROSPECTION_SECRET:-gatekeeper-demo-secret}
     volumes:
       # Overrides the config baked into the image with the compose
       # variant, which points at "redis" and "mock-backend" by their

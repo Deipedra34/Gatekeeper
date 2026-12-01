@@ -514,6 +514,9 @@ func TestRoute_WebSocketHelpersWithoutLoad(t *testing.T) {
 }
 
 func TestLoad_ShippedConfigsAreValid(t *testing.T) {
+	// Secrets come from the environment docker-compose.yml sets, never
+	// from the files themselves.
+	t.Setenv("GATEKEEPER_INTROSPECTION_SECRET", "test-secret")
 	paths, err := filepath.Glob("../../configs/*.yaml")
 	require.NoError(t, err)
 	require.NotEmpty(t, paths)
