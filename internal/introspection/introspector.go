@@ -3,6 +3,7 @@ package introspection
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -49,8 +50,10 @@ type Introspector struct {
 	now    func() time.Time
 
 	// flights collapses concurrent calls about the same token (keyed by
-	// its hash) into one.
-	flights singleflight.Group
+	// its hash) into one; inflight holds the keys of the calls under way,
+	// so a request joining one isn't charged a call it doesn't make.
+	flights  singleflight.Group
+	inflight sync.Map
 
 	// breaker stops calling an endpoint that keeps failing, for a while.
 	breaker *circuitbreaker.CircuitBreaker
@@ -178,7 +181,9 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 		}
 	}
 
-	if !in.allow(ctx, source) {
+	// Only a request that would start a call spends the address's
+	// allowance; joining one already under way costs the endpoint nothing.
+	if _, joining := in.inflight.Load(key); !joining && !in.allow(ctx, source) {
 		in.stats.rateLimited.Add(1)
 		if in.metrics != nil {
 			in.metrics.IntrospectionRateLimited.Inc()
@@ -278,6 +283,8 @@ func (in *Introspector) stale(prev cached) *Response {
 // Any answer — "inactive" included — counts as a success for it; only
 // failing to get one counts against it.
 func (in *Introspector) ask(ctx context.Context, token, key string, prev cached) (*Response, error) {
+	in.inflight.Store(key, struct{}{})
+	defer in.inflight.Delete(key)
 	ctx = context.WithoutCancel(ctx)
 	if !in.breaker.Allow() {
 		in.stats.breakerRefused.Add(1)
