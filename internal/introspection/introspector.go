@@ -2,12 +2,14 @@ package introspection
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/ratelimiter"
 	"gatekeeper/internal/ratelimiter/store"
 )
 
@@ -49,7 +51,17 @@ type Introspector struct {
 
 	// breaker stops calling an endpoint that keeps failing, for a while.
 	breaker *circuitbreaker.CircuitBreaker
+
+	// perIP limits the calls one source address can cause. Its counters
+	// live in a store of their own, in memory: they're about protecting
+	// the authorization server from this instance.
+	perIP      ratelimiter.Limiter
+	perIPStore *store.MemoryStore
 }
+
+// ErrRateLimited means the token wasn't introspected because its source
+// address has caused too many introspection calls lately.
+var ErrRateLimited = errors.New("introspection: too many calls from this address")
 
 // ErrCircuitOpen wraps ErrUnavailable: the endpoint wasn't asked,
 // because its circuit breaker is open after repeated failures.
@@ -89,6 +101,14 @@ func New(cfg config.IntrospectionConfig, st store.Store, opts ...Option) (*Intro
 			FailuresToReopen:    1,
 		}, nil, ""),
 	}
+	in.perIPStore = store.NewMemoryStore()
+	in.perIP, err = ratelimiter.New("token_bucket", in.perIPStore, ratelimiter.Rule{
+		Rate: cfg.PerIPRateLimit.RequestsPerSecond, Burst: cfg.PerIPRateLimit.Burst,
+	})
+	if err != nil {
+		in.perIPStore.Close()
+		return nil, err
+	}
 	for _, opt := range opts {
 		opt(in)
 	}
@@ -104,15 +124,23 @@ func (in *Introspector) Client() *Client { return in.client }
 // BreakerState is the endpoint circuit breaker's state.
 func (in *Introspector) BreakerState() circuitbreaker.State { return in.breaker.State() }
 
-// Close releases the endpoint client's connections.
-func (in *Introspector) Close() { in.client.Close() }
+// Close releases the endpoint client's connections and the per-address
+// limiter's store.
+func (in *Introspector) Close() {
+	in.client.Close()
+	_ = in.perIPStore.Close()
+}
 
 // Introspect returns what is known about token: a fresh cached result,
 // or the endpoint's answer, which is then cached. Concurrent requests
 // with the same uncached token share one call. An error wraps
 // ErrUnavailable: the endpoint couldn't answer, so the token's validity
 // is unknown.
-func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, error) {
+//
+// source is the client's address. A request that would need a call is
+// refused with ErrRateLimited once its address is over
+// per_ip_rate_limit; cached tokens are never limited.
+func (in *Introspector) Introspect(ctx context.Context, token, source string) (Outcome, error) {
 	key := cacheKey(in.ns, tokenHash(token))
 	prev := load(ctx, in.store, key)
 	if e := prev.entry; e != nil && e.fresh(in.now()) {
@@ -125,6 +153,9 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 		}
 	}
 
+	if !in.allow(ctx, source) {
+		return Outcome{}, ErrRateLimited
+	}
 	v, err, _ := in.flights.Do(key, func() (any, error) {
 		return in.ask(ctx, token, key, prev)
 	})
@@ -135,6 +166,14 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 		return Outcome{}, err
 	}
 	return Outcome{Response: v.(*Response), Source: SourceEndpoint}, nil
+}
+
+// allow spends one of source's introspection calls. A limiter error lets
+// the call through: the limit protects the endpoint, and the breaker is
+// there too.
+func (in *Introspector) allow(ctx context.Context, source string) bool {
+	res, err := in.perIP.Allow(ctx, "introspect:"+source)
+	return err != nil || res.Allowed
 }
 
 // stale returns the cached result to fall back on while the endpoint
