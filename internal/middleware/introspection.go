@@ -1,8 +1,14 @@
 package middleware
 
 import (
+	"errors"
+	"net"
 	"net/http"
 	"strings"
+	"time"
+
+	"gatekeeper/internal/config"
+	"gatekeeper/internal/introspection"
 )
 
 // Responses to requests on introspection routes that don't get through.
@@ -35,4 +41,92 @@ func writeAuthUnavailable(w http.ResponseWriter) {
 func writeTooManyAuthAttempts(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
 	http.Error(w, "too many authentication attempts", http.StatusTooManyRequests)
+}
+
+// AuthOption customises Auth.
+type AuthOption func(*authOptions)
+
+type authOptions struct {
+	introspector *introspection.Introspector
+}
+
+// WithIntrospector has introspection routes validate bearer tokens with
+// in. Without it, every request on such a route gets 503: the token
+// can't be checked, so it's never accepted.
+func WithIntrospector(in *introspection.Introspector) AuthOption {
+	return func(o *authOptions) { o.introspector = in }
+}
+
+// introspectionAuth decides requests on introspection routes.
+type introspectionAuth struct {
+	in     *introspection.Introspector
+	policy introspection.Policy
+	now    func() time.Time
+}
+
+func newIntrospectionAuth(in *introspection.Introspector) *introspectionAuth {
+	a := &introspectionAuth{in: in, now: time.Now}
+	if in != nil {
+		a.policy = introspection.PolicyFor(in.Config())
+	}
+	return a
+}
+
+// Why a token wasn't checked at all, for logs: the endpoint couldn't
+// answer, or the client's address is over its introspection call limit.
+const (
+	reasonEndpointError = "endpoint_error"
+	reasonRateLimited   = "rate_limited"
+)
+
+// decide authenticates r by introspecting its bearer token.
+func (a *introspectionAuth) decide(r *http.Request) authOutcome {
+	fail := func(reason string, reject func(http.ResponseWriter)) authOutcome {
+		return authOutcome{method: config.AuthModeIntrospection, reason: reason, reject: reject}
+	}
+	token, presented := bearerToken(r)
+	if !presented {
+		return fail(introspection.ReasonMissing, bearerChallenge(false))
+	}
+	if a.in == nil {
+		return fail(reasonEndpointError, writeAuthUnavailable)
+	}
+	out, err := a.in.Introspect(r.Context(), token, sourceAddr(r))
+	switch {
+	case errors.Is(err, introspection.ErrRateLimited):
+		return fail(reasonRateLimited, writeTooManyAuthAttempts)
+	case err != nil:
+		return fail(reasonEndpointError, writeAuthUnavailable)
+	}
+	if reason := a.policy.Check(out.Response, a.now()); reason != "" {
+		if reason == introspection.ReasonInsufficientScope {
+			scopes := a.policy.Scopes
+			return fail(reason, func(w http.ResponseWriter) { writeInsufficientScope(w, scopes) })
+		}
+		return fail(reason, bearerChallenge(true))
+	}
+	id, ok := a.in.Identify(out.Response)
+	if !ok {
+		return fail(introspection.ReasonNoIdentity, bearerChallenge(true))
+	}
+	return authOutcome{
+		id:     Identity{Method: config.AuthModeIntrospection, Client: id.Client, Tier: id.Tier, Scopes: id.Scopes},
+		method: config.AuthModeIntrospection,
+		ok:     true,
+	}
+}
+
+// sourceAddr is the address introspection calls are counted against:
+// the one access control resolved (which believes X-Forwarded-For only
+// from trusted proxies), else the connection's peer — never a header a
+// client could set to dodge the limit.
+func sourceAddr(r *http.Request) string {
+	if addr, ok := ClientAddrFrom(r.Context()); ok {
+		return addr.String()
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

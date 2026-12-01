@@ -44,16 +44,19 @@ func APIKeyAuth(cfg config.AuthConfig) Middleware {
 // Identity records how a request authenticated, for middleware further
 // down the chain (the rate limiter) to read back via IdentityFrom.
 type Identity struct {
-	// Method is config.AuthModeAPIKey, config.AuthModeJWT, or
-	// config.AuthModeMTLS.
+	// Method is config.AuthModeAPIKey, config.AuthModeJWT,
+	// config.AuthModeMTLS, or config.AuthModeIntrospection.
 	Method string
-	// Client is the value of the configured client id claim (JWT) or
-	// certificate field (mTLS). Unset for API keys.
+	// Client is the value of the configured client id claim (JWT),
+	// certificate field (mTLS), or identity_field (introspection). Unset
+	// for API keys.
 	Client string
-	// Tier is the value of the configured tier claim (JWT) or the tier
-	// the certificate's CN/OU maps to (mTLS), or "" for none — the
-	// default tier. Unset for API keys.
+	// Tier is the value of the configured tier claim (JWT and
+	// introspection) or the tier the certificate's CN/OU maps to (mTLS),
+	// or "" for none — the default tier. Unset for API keys.
 	Tier string
+	// Scopes are an introspected token's scopes. Unset otherwise.
+	Scopes []string
 }
 
 type identityKey struct{}
@@ -88,8 +91,13 @@ func withIdentity(r *http.Request, id Identity) *http.Request {
 // metrics.Metrics.AuthRequests for how failures are attributed. A
 // rejected WebSocket handshake is additionally counted as a handshake
 // rejection with reason "auth".
-func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.Metrics) (Middleware, error) {
+func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.Metrics, opts ...AuthOption) (Middleware, error) {
 	valid := keySet(cfg.APIKeys)
+	var o authOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	introspect := newIntrospectionAuth(o.introspector)
 
 	var verifier *jwtVerifier
 	if cfg.Enabled && cfg.JWT.Algorithm != "" {
@@ -153,6 +161,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 				return authOutcome{method: config.AuthModeMTLS, reject: plainUnauthorized("valid client certificate required")}
 			}
 			return authOutcome{id: id, method: config.AuthModeMTLS, ok: true}
+
+		case config.AuthModeIntrospection:
+			return introspect.decide(r)
 
 		case config.AuthModeEither:
 			if validAPIKey(valid, r.Header.Get(cfg.Header)) {
@@ -225,7 +236,10 @@ type authOutcome struct {
 	id     Identity
 	method string
 	ok     bool
-	reject func(http.ResponseWriter) // writes the 401; set when !ok
+	reject func(http.ResponseWriter) // writes the 401 (403, 429, 503); set when !ok
+	// reason says why an introspected token was refused, for logs;
+	// never sent to the client.
+	reason string
 }
 
 func bearerChallenge(invalidToken bool) func(http.ResponseWriter) {
