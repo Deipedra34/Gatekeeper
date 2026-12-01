@@ -38,7 +38,7 @@ type idp struct {
 	down   atomic.Bool
 }
 
-func newIdP(t *testing.T) *idp {
+func newIdP(t testing.TB) *idp {
 	t.Helper()
 	f := &idp{tokens: map[string]map[string]any{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
