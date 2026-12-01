@@ -107,6 +107,44 @@ auth:
   #       ou: ["premium-customers"]
   #       cn: ["acme-billing"]
 
+  # OAuth2 token introspection (RFC 7662), for routes with auth_mode
+  # "introspection" (and "either", with use_in_either). Opaque bearer
+  # tokens are checked by asking the authorization server, and what it
+  # says is cached. See README.md's "OAuth2 token introspection" section.
+  #
+  # introspection:
+  #   endpoint: "https://auth.example.com/oauth2/introspect"  # https only...
+  #   # allow_insecure_http: true    # ...unless this: local development only
+  #   client_id: gatekeeper
+  #   # The client secret never goes in this file: name an env var or a
+  #   # file holding it (exactly one).
+  #   client_secret_env: GATEKEEPER_INTROSPECTION_SECRET
+  #   # client_secret_file: /run/secrets/introspection-secret
+  #   timeout: 2s                    # per call (default 2s)
+  #   required_scopes: ["orders:read"]   # all required; missing one -> 403
+  #   required_audience: gatekeeper  # optional: must be one of aud
+  #   issuer: "https://auth.example.com"  # optional: must equal iss
+  #   leeway: 0s                     # clock skew for exp / nbf
+  #   identity_field: sub            # sub (default), client_id, or username
+  #   tier_claim: plan               # optional: a field naming the tier
+  #   tier_scopes:                   # optional: or a scope that grants one
+  #     - {scope: "api:premium", tier: premium}
+  #   forward_claims:                # optional: claims sent to the backend;
+  #     sub: X-Auth-Subject          # client-sent copies are always removed
+  #     scope: X-Auth-Scope
+  #   cache_ttl: 30s                 # reuse an answer this long, never past exp
+  #   negative_cache_ttl: 0s         # cache "inactive" this long (0: off)
+  #   on_error: fail_closed          # endpoint down: 503 (default), or
+  #                                  # stale_while_error: accept a token seen
+  #                                  # active within max_stale
+  #   max_stale: 5m
+  #   max_response_bytes: 65536
+  #   max_idle_conns: 32
+  #   max_conns: 64
+  #   circuit_breaker: {failure_threshold: 5, open_duration: 30s}
+  #   per_ip_rate_limit: {requests_per_second: 10, burst: 20}  # calls per address
+  #   use_in_either: false
+
 cors:
   enabled: true
   allowed_origins: ["*"]
