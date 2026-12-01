@@ -20,6 +20,10 @@ const (
 	// SourceNegativeCache: a cached "inactive" (negative_cache_ttl), no
 	// call made.
 	SourceNegativeCache = "negative_hit"
+	// SourceStale: the endpoint couldn't answer, and on_error is
+	// stale_while_error: a cached result past its cache_ttl, confirmed
+	// active within the last max_stale.
+	SourceStale = "stale"
 )
 
 // Outcome is the answer about one token.
@@ -125,9 +129,33 @@ func (in *Introspector) Introspect(ctx context.Context, token string) (Outcome, 
 		return in.ask(ctx, token, key, prev)
 	})
 	if err != nil {
+		if r := in.stale(prev); r != nil {
+			return Outcome{Response: r, Source: SourceStale}, nil
+		}
 		return Outcome{}, err
 	}
 	return Outcome{Response: v.(*Response), Source: SourceEndpoint}, nil
+}
+
+// stale returns the cached result to fall back on while the endpoint
+// can't answer, or nil: only with on_error stale_while_error, only for a
+// token the endpoint said was active, and only within max_stale of when
+// it said so. The policy (expiry included) is still checked on it by the
+// caller, so a stale answer never outlives the token. With fail_closed,
+// nothing is ever accepted without the endpoint's answer.
+func (in *Introspector) stale(prev cached) *Response {
+	e := prev.entry
+	if in.cfg.OnError != config.IntrospectionStaleWhileError || e == nil || !e.Active {
+		return nil
+	}
+	if in.now().UnixNano() >= e.CheckedAt+in.cfg.MaxStale.Duration.Nanoseconds() {
+		return nil
+	}
+	r, err := Parse(e.Body)
+	if err != nil {
+		return nil
+	}
+	return r
 }
 
 // ask calls the endpoint about token and caches the answer. However many
@@ -173,8 +201,16 @@ func (in *Introspector) remember(ctx context.Context, key string, prev cached, b
 		}, ttl)
 		return
 	}
-	ttl := positiveTTL(r, now, in.cfg.CacheTTL.Duration)
+	fresh := positiveTTL(r, now, in.cfg.CacheTTL.Duration)
+	keep := fresh
+	if in.cfg.OnError == config.IntrospectionStaleWhileError {
+		// Kept past its freshness, as a fallback for an outage: up to
+		// max_stale after now, never past the token's expiry.
+		if stale := positiveTTL(r, now, in.cfg.MaxStale.Duration); stale > keep {
+			keep = stale
+		}
+	}
 	save(ctx, in.store, key, prev, &entry{
-		Body: body, Active: true, FreshUntil: now.Add(ttl).UnixNano(), CheckedAt: now.UnixNano(),
-	}, ttl)
+		Body: body, Active: true, FreshUntil: now.Add(fresh).UnixNano(), CheckedAt: now.UnixNano(),
+	}, keep)
 }
