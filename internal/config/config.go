@@ -126,7 +126,8 @@ const (
 	// AuthModeJWT requires a valid JWT in "Authorization: Bearer <token>".
 	AuthModeJWT = "jwt"
 	// AuthModeEither accepts a valid API key, a valid JWT, or a verified
-	// client certificate.
+	// client certificate — and, with auth.introspection.use_in_either, an
+	// introspected token.
 	AuthModeEither = "either"
 	// AuthModeMTLS requires a client certificate verified against
 	// tls.client_ca_file during the TLS handshake.
@@ -142,6 +143,10 @@ type AuthConfig struct {
 	APIKeys []string   `yaml:"api_keys"`
 	JWT     JWTConfig  `yaml:"jwt"`
 	MTLS    MTLSConfig `yaml:"mtls"`
+
+	// Introspection validates opaque bearer tokens with an RFC 7662
+	// endpoint, for routes with auth_mode introspection.
+	Introspection IntrospectionConfig `yaml:"introspection"`
 }
 
 // JWTConfig controls validation of bearer tokens on routes whose
@@ -226,7 +231,8 @@ type Route struct {
 	CircuitBreaker RouteCircuitBreaker `yaml:"circuit_breaker"`
 
 	// AuthMode is the credential this route requires when auth is
-	// enabled: "api_key" (the default), "jwt", "mtls", or "either".
+	// enabled: "api_key" (the default), "jwt", "mtls", "introspection",
+	// or "either".
 	AuthMode string `yaml:"auth_mode"`
 
 	// BackendTLS configures TLS from Gatekeeper to this route's backend
@@ -506,6 +512,7 @@ func (c *Config) applyDefaults() {
 		c.Auth.JWT.ClientIDClaim = "sub"
 	}
 	c.Auth.MTLS.applyDefaults()
+	c.Auth.Introspection.applyDefaults()
 	c.TLS.applyDefaults()
 	c.Tracing.applyDefaults()
 	c.Admin.applyDefaults()
@@ -686,7 +693,7 @@ func (c *Config) validate() error {
 		return err
 	}
 
-	usesAPIKey, usesJWT, usesEither, usesMTLS := false, false, false, false
+	usesAPIKey, usesJWT, usesEither, usesMTLS, usesIntrospection := false, false, false, false, false
 	for i, r := range c.Routes {
 		switch r.EffectiveAuthMode() {
 		case AuthModeAPIKey:
@@ -697,8 +704,10 @@ func (c *Config) validate() error {
 			usesEither = true
 		case AuthModeMTLS:
 			usesMTLS = true
+		case AuthModeIntrospection:
+			usesIntrospection = true
 		default:
-			return fmt.Errorf("routes[%d]: auth_mode must be one of api_key, jwt, mtls, either, got %q", i, r.AuthMode)
+			return fmt.Errorf("routes[%d]: auth_mode must be one of api_key, jwt, mtls, introspection, either, got %q", i, r.AuthMode)
 		}
 	}
 
@@ -707,9 +716,10 @@ func (c *Config) validate() error {
 	if c.Auth.Enabled && usesAPIKey && len(c.Auth.APIKeys) == 0 {
 		return fmt.Errorf("auth.enabled is true but auth.api_keys is empty")
 	}
-	// "either" needs JWT config unless verified client certificates can
-	// satisfy it instead.
-	jwtRequired := usesJWT || (usesEither && !c.TLS.VerifiesClientCerts())
+	// "either" needs JWT config unless verified client certificates or
+	// introspected tokens can satisfy it instead.
+	introspectionInEither := c.Auth.Introspection.Configured() && c.Auth.Introspection.UseInEither
+	jwtRequired := usesJWT || (usesEither && !c.TLS.VerifiesClientCerts() && !introspectionInEither)
 	if err := c.Auth.JWT.validate(c.Auth.Enabled && jwtRequired); err != nil {
 		return err
 	}
@@ -717,6 +727,9 @@ func (c *Config) validate() error {
 		return fmt.Errorf("a route uses auth_mode mtls, which needs tls.enabled: true and tls.client_auth verify_if_given or require_and_verify (with tls.client_ca_file)")
 	}
 	if err := c.Auth.MTLS.validate(c.RateLimit.Tiers); err != nil {
+		return err
+	}
+	if err := c.Auth.Introspection.validate(c.Auth.Enabled && usesIntrospection, c.RateLimit.Tiers); err != nil {
 		return err
 	}
 
