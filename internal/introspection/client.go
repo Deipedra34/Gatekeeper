@@ -66,15 +66,33 @@ func NewClient(cfg config.IntrospectionConfig, secret string) (*Client, error) {
 		TLSHandshakeTimeout:   cfg.Timeout.Duration,
 		ResponseHeaderTimeout: cfg.Timeout.Duration,
 	}
-	return &Client{
+	c := &Client{
 		endpoint: cfg.Endpoint,
 		host:     u.Host,
 		clientID: cfg.ClientID,
 		secret:   secret,
 		timeout:  cfg.Timeout.Duration,
 		maxBytes: cfg.MaxResponseBytes,
-		http:     &http.Client{Transport: transport},
-	}, nil
+	}
+	c.http = &http.Client{Transport: transport, CheckRedirect: c.checkRedirect}
+	return c, nil
+}
+
+// maxRedirects bounds the redirects followed on the endpoint's own host.
+const maxRedirects = 3
+
+// errRedirect refuses a redirect the client won't follow.
+var errRedirect = errors.New("redirect refused")
+
+// checkRedirect follows a redirect only to the endpoint's own host, on
+// the same scheme, a few times at most. A redirect anywhere else could
+// hand the token (in a re-sent body) or the client credentials to a host
+// they were never meant for, so it fails the call instead.
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects || req.URL.Host != c.host || req.URL.Scheme != via[0].URL.Scheme {
+		return errRedirect
+	}
+	return nil
 }
 
 // Host is the endpoint's host, for traces and the admin API.
@@ -110,6 +128,10 @@ func (c *Client) Call(ctx context.Context, token string) ([]byte, error) {
 		// its class anyway.
 		return nil, unavailable("request failed: %s", errorClass(err))
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, unavailable("endpoint answered with a redirect (%d)", resp.StatusCode)
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -131,6 +153,8 @@ func (c *Client) Call(ctx context.Context, token string) ([]byte, error) {
 func errorClass(err error) string {
 	var netErr net.Error
 	switch {
+	case errors.Is(err, errRedirect):
+		return "redirect to another host refused"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"
 	case errors.Is(err, context.Canceled):
