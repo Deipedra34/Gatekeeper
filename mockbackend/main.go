@@ -18,6 +18,11 @@
 //	POST /_admin/slow?delay=2s   every request waits that long first
 //	POST /_admin/recover  back to normal
 //	GET  /_admin/status   current mode
+//
+// It's also a mock OAuth2 authorization server for introspection demos:
+// /_oauth/tokens issues opaque tokens with the scopes, expiry, and active
+// state asked for, and /oauth/introspect answers RFC 7662 introspection
+// requests about them (see oauth.go).
 package main
 
 import (
@@ -118,6 +123,9 @@ func main() {
 	http.HandleFunc("/ws/echo", handleWebSocketEcho)
 	http.HandleFunc("/health", handleHealth)
 	http.HandleFunc("/_admin/", handleAdmin)
+	http.HandleFunc("/_oauth/tokens", handleIssueToken)
+	http.HandleFunc("/_oauth/revoke", handleRevokeToken)
+	http.HandleFunc("/oauth/introspect", handleIntrospect)
 
 	addr := ":" + port
 	log.Printf("mock-backend %s: listening on %s", instance, addr)

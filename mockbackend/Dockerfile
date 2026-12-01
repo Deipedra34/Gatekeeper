@@ -8,7 +8,7 @@ FROM golang:1.26-alpine AS builder
 WORKDIR /src
 
 COPY go.mod ./
-COPY main.go ./
+COPY *.go ./
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
     -o /out/mockbackend .
