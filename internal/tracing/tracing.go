@@ -44,6 +44,7 @@ const ScopeName = "gatekeeper"
 // Span names for the request pipeline's stages.
 const (
 	SpanAuth                = "auth"
+	SpanIntrospection       = "auth.introspection"
 	SpanRateLimit           = "rate_limit"
 	SpanValidation          = "validation"
 	SpanCacheLookup         = "cache.lookup"
@@ -68,6 +69,17 @@ const (
 	AttrAuthMode   = attribute.Key("gatekeeper.auth.mode")
 	AttrAuthMethod = attribute.Key("gatekeeper.auth.method")
 	AttrAuthResult = attribute.Key("gatekeeper.auth.result")
+	// AttrAuthReason is why an introspected token was refused (inactive,
+	// expired, insufficient_scope, endpoint_error, ...): a fixed set,
+	// never anything from the token.
+	AttrAuthReason = attribute.Key("gatekeeper.auth.reason")
+
+	// AttrIntrospectionCache is where an introspection answer came from:
+	// hit, negative_hit, miss, or stale. AttrIntrospectionResult is what
+	// an introspection call got: active, inactive, or error. The token
+	// itself, and its hash, are never recorded.
+	AttrIntrospectionCache  = attribute.Key("gatekeeper.introspection.cache")
+	AttrIntrospectionResult = attribute.Key("gatekeeper.introspection.result")
 
 	AttrRateLimitAllowed   = attribute.Key("gatekeeper.ratelimit.allowed")
 	AttrRateLimitAlgorithm = attribute.Key("gatekeeper.ratelimit.algorithm")

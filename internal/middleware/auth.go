@@ -238,6 +238,12 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 				record(out.method, out.ok)
 			}
 			span.SetAttributes(tracing.AttrAuthMethod.String(out.method), tracing.AttrAuthResult.String(authResult))
+			if out.source != "" {
+				span.SetAttributes(tracing.AttrIntrospectionCache.String(out.source))
+			}
+			if out.reason != "" {
+				span.SetAttributes(tracing.AttrAuthReason.String(out.reason))
+			}
 			if !out.ok {
 				tracing.Fail(span, "unauthorized")
 				span.End()
@@ -271,6 +277,9 @@ type authOutcome struct {
 	// health check on an introspection route): it's neither a success
 	// nor a failure in the auth counts.
 	skipped bool
+	// source is where an introspection answer came from (hit, miss,
+	// ...), "" when there was none.
+	source string
 }
 
 func bearerChallenge(invalidToken bool) func(http.ResponseWriter) {

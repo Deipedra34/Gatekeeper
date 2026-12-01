@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
 
 	"gatekeeper/internal/circuitbreaker"
@@ -12,6 +13,7 @@ import (
 	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/ratelimiter"
 	"gatekeeper/internal/ratelimiter/store"
+	"gatekeeper/internal/tracing"
 )
 
 // Where an introspection result came from.
@@ -183,6 +185,20 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 	return Outcome{Response: v.(*Response), Source: SourceEndpoint}, nil
 }
 
+// traceCall records a call's result (r is nil on failure) on its span.
+func traceCall(span trace.Span, r *Response) {
+	switch {
+	case r == nil:
+		span.SetAttributes(tracing.AttrIntrospectionResult.String("error"))
+		tracing.Fail(span, "introspection endpoint unavailable")
+	case r.Active:
+		span.SetAttributes(tracing.AttrIntrospectionResult.String("active"))
+	default:
+		span.SetAttributes(tracing.AttrIntrospectionResult.String("inactive"))
+	}
+	span.End()
+}
+
 // countLookup counts a lookup answered from source.
 func (in *Introspector) countLookup(source string) {
 	if in.metrics != nil {
@@ -251,6 +267,8 @@ func (in *Introspector) ask(ctx context.Context, token, key string, prev cached)
 		return nil, ErrCircuitOpen
 	}
 	start := in.now()
+	ctx, span := tracing.Start(ctx, tracing.SpanIntrospection, trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(tracing.AttrServerAddress.String(in.client.Host())))
 	body, err := in.client.Call(ctx, token)
 	var r *Response
 	if err == nil {
@@ -258,6 +276,7 @@ func (in *Introspector) ask(ctx context.Context, token, key string, prev cached)
 	}
 	in.breaker.Report(err == nil)
 	in.countCall(r, in.now().Sub(start))
+	traceCall(span, r)
 	if err != nil {
 		return nil, err
 	}

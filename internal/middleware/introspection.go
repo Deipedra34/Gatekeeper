@@ -99,8 +99,9 @@ func (a *introspectionAuth) inEither() bool {
 
 // decide authenticates r by introspecting its bearer token.
 func (a *introspectionAuth) decide(r *http.Request) authOutcome {
+	var source string
 	fail := func(reason string, reject func(http.ResponseWriter)) authOutcome {
-		return authOutcome{method: config.AuthModeIntrospection, reason: reason, reject: reject}
+		return authOutcome{method: config.AuthModeIntrospection, reason: reason, reject: reject, source: source}
 	}
 	token, presented := bearerToken(r)
 	if !presented {
@@ -116,6 +117,7 @@ func (a *introspectionAuth) decide(r *http.Request) authOutcome {
 	case err != nil:
 		return fail(reasonEndpointError, writeAuthUnavailable)
 	}
+	source = out.Source
 	if reason := a.policy.Check(out.Response, a.now()); reason != "" {
 		if reason == introspection.ReasonInsufficientScope {
 			scopes := a.policy.Scopes
@@ -132,6 +134,7 @@ func (a *introspectionAuth) decide(r *http.Request) authOutcome {
 		method:  config.AuthModeIntrospection,
 		ok:      true,
 		forward: a.in.Forwarded(out.Response),
+		source:  source,
 	}
 }
 
