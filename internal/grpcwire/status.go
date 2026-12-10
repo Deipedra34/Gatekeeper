@@ -32,6 +32,20 @@ func IsGRPC(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.ProtoMajor == 2 && IsGRPCContentType(r.Header.Get(HeaderContentType))
 }
 
+// SplitMethod splits a gRPC request path, "/pkg.Service/Method", into
+// its service and method names.
+func SplitMethod(path string) (service, method string, ok bool) {
+	rest, ok := strings.CutPrefix(path, "/")
+	if !ok {
+		return "", "", false
+	}
+	service, method, ok = strings.Cut(rest, "/")
+	if !ok || service == "" || method == "" || strings.Contains(method, "/") {
+		return "", "", false
+	}
+	return service, method, true
+}
+
 // IsGRPCContentType reports whether ct is a gRPC content-type.
 func IsGRPCContentType(ct string) bool {
 	rest, ok := strings.CutPrefix(ct, ContentType)

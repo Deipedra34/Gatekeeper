@@ -93,15 +93,7 @@ func (s *grpcSettings) override(path string) *grpcMethod {
 // splitMethod splits a gRPC request path, "/pkg.Service/Method", into
 // its service and method names.
 func splitMethod(path string) (service, method string, ok bool) {
-	rest, ok := strings.CutPrefix(path, "/")
-	if !ok {
-		return "", "", false
-	}
-	service, method, ok = strings.Cut(rest, "/")
-	if !ok || service == "" || method == "" || strings.Contains(method, "/") {
-		return "", "", false
-	}
-	return service, method, true
+	return grpcwire.SplitMethod(path)
 }
 
 // Reflection services, v1 and the older v1alpha clients still use.
