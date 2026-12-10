@@ -19,6 +19,11 @@
 #     -d '{"sub":"alice","scope":"demo:read","tier":"premium"}' | jq -r .access_token)
 #   curl -i http://localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN"
 #
+# gRPC calls to echo.v1.Echo go to the example gRPC echo backend
+# (examples/grpc-echo), over the same port (the demo allows h2c):
+#   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '{"value":"hi"}' \
+#     localhost:8080 echo.v1.Echo/Say
+#
 # See README.md for more.
 
 services:
@@ -45,6 +50,16 @@ services:
       INTROSPECTION_CLIENT_ID: gatekeeper
       INTROSPECTION_CLIENT_SECRET: ${GATEKEEPER_INTROSPECTION_SECRET:-gatekeeper-demo-secret}
 
+  # The example gRPC backend behind the gateway's echo.v1.Echo route:
+  # plaintext HTTP/2 on the compose network only.
+  grpc-echo:
+    build:
+      context: .
+      dockerfile: examples/grpc-echo/Dockerfile
+    restart: unless-stopped
+    expose:
+      - "50051"
+
   gatekeeper:
     build:
       context: .
@@ -54,6 +69,8 @@ services:
       redis:
         condition: service_healthy
       mock-backend:
+        condition: service_started
+      grpc-echo:
         condition: service_started
     ports:
       # Gatekeeper is the only service reachable from the host.

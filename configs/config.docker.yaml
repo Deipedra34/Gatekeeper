@@ -13,6 +13,11 @@ server:
   read_timeout: 10s
   write_timeout: 10s
   idle_timeout: 60s
+  # gRPC clients (grpcurl -plaintext) speak HTTP/2 without TLS: h2c. Fine
+  # for a local demo; behind real clients, serve TLS instead (ALPN then
+  # negotiates HTTP/2) and leave this off.
+  http2:
+    allow_h2c: true
 
 storage:
   backend: redis
@@ -104,6 +109,33 @@ routes:
       enabled: true
       openapi_file: "examples/openapi/orders.yaml"
       mode: enforce
+  # gRPC: echo.v1.Echo on the example gRPC echo backend (examples/grpc-echo),
+  # with its health service and server reflection, so grpcurl can list and
+  # describe it. Calls are authenticated with the x-api-key metadata and
+  # rate limited like any request: one token per call. See README.md, "gRPC".
+  #   grpcurl -plaintext -H "x-api-key: demo-free-key" localhost:8080 list
+  #   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '{"value":"one two three"}' localhost:8080 echo.v1.Echo/Split
+  - target: "http://grpc-echo:50051"
+    grpc:
+      enabled: true
+      backend_h2c: true              # the backend serves plaintext HTTP/2
+      match:
+        - service: "echo.v1.Echo"
+        - service: "grpc.health.v1.Health"
+        - prefix: "/grpc.reflection."
+      allow_reflection: true
+      stream_idle_timeout: 2m
+      max_concurrent_streams_per_client: 20
+      methods:
+        - method: "/echo.v1.Echo/Say"
+          timeout: 2s
+          retry_on_unavailable: true
+        - method: "/echo.v1.Echo/Chat"
+          stream_message_rate: {messages_per_second: 20, burst: 40}
+    health_check:
+      enabled: true
+      type: grpc
+      grpc_service: "echo.v1.Echo"
   - path_prefix: "/"
     target: "http://mock-backend:9000"
 
