@@ -158,56 +158,97 @@ func (c *grpcCall) maxMessageBytes() int64 {
 // backend whose breaker is open goes to another one, and when every
 // healthy backend's breaker is open the call fails fast with UNAVAILABLE
 // without reaching any.
+//
+// Calls are never retried, with one exception: see serveRetrying.
 func (c *grpcCall) serve() {
-	b, err := c.t.pickBackend(c.req, nil, 1)
-	switch {
-	case errors.Is(err, errCircuitOpen):
-		c.t.recordCircuitRejection()
-		c.fail(codes.Unavailable, "circuit breaker open: backend temporarily unavailable")
-		return
-	case err != nil:
-		c.fail(codes.Unavailable, "no healthy backend available")
+	if c.method != nil && c.method.retry && c.t.retry.MaxRetries > 0 {
+		c.serveRetrying()
 		return
 	}
-	c.backend = b
-	defer c.releaseBreaker()
-	release := b.Acquire()
-	defer release()
-	// A backend a reload removed drains: its calls get the route's
-	// drain_timeout to finish, then end with UNAVAILABLE, and their
-	// clients reconnect elsewhere.
-	stopDrain := context.AfterFunc(b.Context(), func() { c.cancel(errBackendDrained) })
-	defer stopDrain()
+	c.serveOnce(c.req.Body)
+}
+
+// serveOnce relays the call to one backend, taking the client's messages
+// from body.
+func (c *grpcCall) serveOnce(body io.Reader) {
+	b, ok := c.pick(nil, 1)
+	if !ok {
+		return
+	}
+	defer c.use(b)()
 
 	// The client's messages go to the backend through a pipe, fed as they
 	// arrive: the backend's response can start (and stream) before the
 	// client has finished sending.
 	pr, pw := io.Pipe()
-	go c.relayRequest(pw)
+	go c.relayRequest(pw, body)
 	defer pr.Close()
 
-	resp, err := b.Settings().Transport.RoundTrip(c.outgoing(c.ctx, b, pr))
+	resp, err := c.roundTrip(b, pr)
 	if err != nil {
-		if cause := context.Cause(c.ctx); c.ctx.Err() != nil && !errors.Is(cause, errCallEnded) {
-			c.end(cause)
-			return
-		}
-		code, msg := backendErrorStatus(err)
-		log.Printf("proxy: gRPC backend %s failed %s before answering: %v", b.Label(), c.req.URL.Path, err)
-		c.report(false)
-		c.fail(code, msg)
+		c.attemptFailed(b, err)
 		return
 	}
 	defer resp.Body.Close()
 	c.relayResponse(resp)
 }
 
-// relayRequest copies the client's messages into pw until the client
-// half-closes the stream, then closes pw so the backend sees the end of
-// the stream too. A broken client stream ends the call.
-func (c *grpcCall) relayRequest(pw *io.PipeWriter) {
+// pick chooses the backend for attempt, avoiding those already tried.
+// When none can be had it answers the call and returns false.
+func (c *grpcCall) pick(tried map[*lb.Backend]bool, attempt int) (*lb.Backend, bool) {
+	b, err := c.t.pickBackend(c.req, tried, attempt)
+	switch {
+	case errors.Is(err, errCircuitOpen):
+		c.t.recordCircuitRejection()
+		c.fail(codes.Unavailable, "circuit breaker open: backend temporarily unavailable")
+		return nil, false
+	case err != nil:
+		c.fail(codes.Unavailable, "no healthy backend available")
+		return nil, false
+	}
+	return b, true
+}
+
+// use makes b the backend of the call's current attempt, counted in
+// flight on it, and returns the function that ends the attempt.
+func (c *grpcCall) use(b *lb.Backend) (done func()) {
+	c.backend, c.reported = b, false
+	release := b.Acquire()
+	// A backend a reload removed drains: its calls get the route's
+	// drain_timeout to finish, then end with UNAVAILABLE, and their
+	// clients reconnect elsewhere.
+	stopDrain := context.AfterFunc(b.Context(), func() { c.cancel(errBackendDrained) })
+	return func() {
+		stopDrain()
+		release()
+		c.releaseBreaker()
+	}
+}
+
+// roundTrip sends the call to b with body as its messages.
+func (c *grpcCall) roundTrip(b *lb.Backend, body io.Reader) (*http.Response, error) {
+	return b.Settings().Transport.RoundTrip(c.outgoing(c.ctx, b, body))
+}
+
+// attemptFailed answers the call after the attempt on b failed with err
+// before the backend answered.
+func (c *grpcCall) attemptFailed(b *lb.Backend, err error) {
+	if cause := context.Cause(c.ctx); c.ctx.Err() != nil && !errors.Is(cause, errCallEnded) {
+		c.end(cause)
+		return
+	}
+	code, msg := backendErrorStatus(err)
+	log.Printf("proxy: gRPC backend %s failed %s before answering: %v", b.Label(), c.req.URL.Path, err)
+	c.report(false)
+	c.fail(code, msg)
+}
+
+// relayRequest copies the client's messages from src into pw until the
+// client half-closes the stream, then closes pw so the backend sees the
+// end of the stream too. A broken client stream ends the call.
+func (c *grpcCall) relayRequest(pw *io.PipeWriter, src io.Reader) {
 	bucket := newMessageBucket(c.messageRate(), time.Now())
-	st, err := grpcwire.Relay(pw, c.req.Body, grpcwire.RelayOptions{
+	st, err := grpcwire.Relay(pw, src, grpcwire.RelayOptions{
 		MaxMessageBytes: c.maxMessageBytes(),
 		OnMessage: func(int64) error {
 			if bucket != nil && !bucket.allow(time.Now()) {
