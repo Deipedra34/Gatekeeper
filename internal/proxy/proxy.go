@@ -479,6 +479,13 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer done()
 	}
 
+	// A gRPC route relays calls itself: no transforms, cache, or HTTP
+	// retries apply.
+	if rt.grpc != nil {
+		r.serveGRPC(w, req, rt)
+		return
+	}
+
 	// Decided on the request as the client sent it — before transforms
 	// rewrite its path — and once the variant is known.
 	if r.faults != nil && !websocket.IsUpgrade(req) {
