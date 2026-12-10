@@ -23,6 +23,7 @@ import (
 type grpcCall struct {
 	r   *Router
 	rt  *route
+	t   *retryTransport
 	w   http.ResponseWriter
 	req *http.Request
 
@@ -68,6 +69,9 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	defer cancel(errCallEnded)
 	c := &grpcCall{r: r, rt: rt, w: w, req: req, ctx: ctx, cancel: cancel,
 		method: rt.grpc.override(req.URL.Path)}
+	// The route's (or the split variant's) transport: its pool, breakers,
+	// and retry policy.
+	c.t = rt.proxy.Transport.(*retryTransport)
 
 	// A call lives as long as its stream does: the server's read and
 	// write timeouts, meant for ordinary requests, would cut a
@@ -149,13 +153,24 @@ func (c *grpcCall) maxMessageBytes() int64 {
 // it for its whole life: every message of a stream goes to the same
 // backend, which counts the call as in flight (least_connections sees
 // it) until it ends.
+//
+// Each backend's circuit breaker admits the call or not: a call to a
+// backend whose breaker is open goes to another one, and when every
+// healthy backend's breaker is open the call fails fast with UNAVAILABLE
+// without reaching any.
 func (c *grpcCall) serve() {
-	b, err := c.rt.pool.Pick(c.req, nil, nil)
-	if err != nil {
+	b, err := c.t.pickBackend(c.req, nil, 1)
+	switch {
+	case errors.Is(err, errCircuitOpen):
+		c.t.recordCircuitRejection()
+		c.fail(codes.Unavailable, "circuit breaker open: backend temporarily unavailable")
+		return
+	case err != nil:
 		c.fail(codes.Unavailable, "no healthy backend available")
 		return
 	}
 	c.backend = b
+	defer c.releaseBreaker()
 	release := b.Acquire()
 	defer release()
 	// A backend a reload removed drains: its calls get the route's
@@ -369,7 +384,21 @@ func (c *grpcCall) report(success bool) {
 		return
 	}
 	c.reported = true
-	c.rt.pool.Report(c.backend, success)
+	// Fed to the circuit breaker (which admitted the call) and the
+	// passive health check alike.
+	c.t.report(c.backend, success)
+}
+
+// releaseBreaker gives back the circuit breaker's admission of a call
+// whose outcome was never reported, because the client went away (or
+// the gateway ended the call) before the backend answered.
+func (c *grpcCall) releaseBreaker() {
+	if c.reported || c.backend == nil {
+		return
+	}
+	if cb := c.backend.Breaker(); cb != nil {
+		cb.Release()
+	}
 }
 
 // endWith ends the call after the response relay failed with err.
