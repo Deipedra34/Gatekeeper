@@ -416,8 +416,15 @@ func (c *grpcCall) relayRequest(pw *io.PipeWriter, src io.Reader) {
 }
 
 // outgoing builds the request to b: the same method path and metadata,
-// with body as its body.
+// with body as its body. A body that can be closed is handed over as is:
+// when the backend ends the call while the client's side is still open,
+// the transport closes it to stop sending, which unblocks a read waiting
+// on the client.
 func (c *grpcCall) outgoing(ctx context.Context, b *lb.Backend, body io.Reader) *http.Request {
+	rc, ok := body.(io.ReadCloser)
+	if !ok {
+		rc = io.NopCloser(body)
+	}
 	target := b.Target()
 	u := &url.URL{Scheme: target.Scheme, Host: target.Host, Path: c.req.URL.Path, RawPath: c.req.URL.RawPath}
 	out := (&http.Request{
@@ -427,7 +434,7 @@ func (c *grpcCall) outgoing(ctx context.Context, b *lb.Backend, body io.Reader) 
 		Proto:      "HTTP/2.0",
 		ProtoMajor: 2,
 		Header:     forwardedMetadata(c.req.Header),
-		Body:       io.NopCloser(body),
+		Body:       rc,
 	}).WithContext(ctx)
 	// Required by gRPC: says the client understands trailers.
 	out.Header.Set("Te", "trailers")
