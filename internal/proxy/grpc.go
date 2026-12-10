@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -129,8 +130,9 @@ func (c *grpcCall) serve() {
 			c.end(cause)
 			return
 		}
-		log.Printf("proxy: gRPC backend %s unreachable for %s: %v", b.Label(), c.req.URL.Path, err)
-		c.fail(codes.Unavailable, "backend unavailable")
+		code, msg := backendErrorStatus(err)
+		log.Printf("proxy: gRPC backend %s failed %s before answering: %v", b.Label(), c.req.URL.Path, err)
+		c.fail(code, msg)
 		return
 	}
 	defer resp.Body.Close()
@@ -293,16 +295,56 @@ func (c *grpcCall) endWith(err error) {
 		return
 	}
 	var tooLarge *grpcwire.MessageTooLargeError
+	var we *grpcwire.WriteError
 	switch {
 	case errors.As(err, &tooLarge):
 		c.fail(codes.ResourceExhausted, "response message larger than the gateway allows")
+	case errors.As(err, &we):
+		// The client went away while a message was on its way: there's
+		// no one left to tell, and the backend call ends with ctx.
+		c.cancel(context.Canceled)
+		c.fail(codes.Canceled, "client went away")
 	default:
-		c.fail(codes.Unavailable, "backend stream failed")
+		code, msg := backendErrorStatus(err)
+		c.fail(code, msg)
 	}
+}
+
+// backendErrorStatus is the status a client gets when the backend's side
+// of a call broke: the gRPC spec's mapping for an HTTP/2 RST_STREAM
+// error code (CANCEL is CANCELLED, REFUSED_STREAM UNAVAILABLE, ...),
+// and UNAVAILABLE for a connection that failed or went away.
+func backendErrorStatus(err error) (codes.Code, string) {
+	msg := err.Error()
+	// net/http doesn't export its HTTP/2 stream error type, but its text
+	// ("stream error: stream ID 3; CANCEL; received from peer") has been
+	// stable for as long as HTTP/2 support has existed.
+	if strings.Contains(msg, "stream error:") {
+		switch {
+		case strings.Contains(msg, "; CANCEL"):
+			return codes.Canceled, "backend cancelled the call"
+		case strings.Contains(msg, "; REFUSED_STREAM"):
+			return codes.Unavailable, "backend refused the call"
+		case strings.Contains(msg, "; ENHANCE_YOUR_CALM"):
+			return codes.ResourceExhausted, "backend is overloaded"
+		case strings.Contains(msg, "; INADEQUATE_SECURITY"):
+			return codes.PermissionDenied, "backend refused the connection's security"
+		default:
+			return codes.Internal, "backend reset the call"
+		}
+	}
+	return codes.Unavailable, "backend unavailable"
 }
 
 // end ends the call for cause, the reason its context was cancelled.
 func (c *grpcCall) end(cause error) {
+	if c.req.Context().Err() != nil {
+		// The client cancelled (or reset) the call; the backend's half
+		// went with it, through the context. Nothing reaches the client
+		// now, but the status is still logged and counted.
+		c.fail(codes.Canceled, "call cancelled by the client")
+		return
+	}
 	var tooLarge *grpcwire.MessageTooLargeError
 	switch {
 	case errors.As(cause, &tooLarge):
