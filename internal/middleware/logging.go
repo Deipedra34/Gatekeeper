@@ -37,6 +37,11 @@ func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, brw, err
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer, so a
+// streamed response can be flushed, and its deadlines changed, through
+// the logger.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 // RequestLogger logs one line per request: method, path, status,
 // duration, and remote address — plus trace_id=<id> when the request is
 // being traced, so a log line leads straight to its trace, and

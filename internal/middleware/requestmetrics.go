@@ -73,3 +73,6 @@ func (r *durationRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	return conn, brw, err
 }
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (r *durationRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
