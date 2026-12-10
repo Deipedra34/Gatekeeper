@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -126,19 +127,59 @@ func (c *grpcCall) outgoing(ctx context.Context, b *lb.Backend, body io.Reader) 
 		Host:       target.Host,
 		Proto:      "HTTP/2.0",
 		ProtoMajor: 2,
-		Header:     c.req.Header.Clone(),
+		Header:     forwardedMetadata(c.req.Header),
 		Body:       io.NopCloser(body),
 	}).WithContext(ctx)
+	// Required by gRPC: says the client understands trailers.
 	out.Header.Set("Te", "trailers")
 	return out
 }
 
+// connectionHeaders describe one HTTP connection, not the call: they're
+// never forwarded in either direction. (HTTP/2 forbids most of them
+// anyway.)
+var connectionHeaders = []string{
+	"Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding",
+	"Upgrade", "Te", "Trailer", "Content-Length",
+}
+
+// forwardedMetadata returns the call's metadata as the backend gets it:
+// every header the client sent — custom metadata, binary (-bin) values,
+// authorization, and the trace context included — minus the
+// connection's own.
+func forwardedMetadata(h http.Header) http.Header {
+	out := h.Clone()
+	for _, k := range connectionHeaders {
+		delete(out, k)
+	}
+	return out
+}
+
 // relayResponse sends the backend's response to the client: headers at
-// once, then each message as soon as it arrives, then the trailers.
+// once, then each message as soon as it arrives, then the trailers. A
+// trailers-only response (a status and no messages, as a backend answers
+// an error) is passed on as one.
 func (c *grpcCall) relayResponse(resp *http.Response) {
+	if resp.StatusCode != http.StatusOK {
+		// Not a gRPC answer at all: a proxy or load balancer in front of
+		// the backend replied. The spec says how clients read those.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		c.fail(fromBackendHTTPStatus(resp.StatusCode), "backend answered HTTP "+strconv.Itoa(resp.StatusCode))
+		return
+	}
+	if !grpcwire.IsGRPCContentType(resp.Header.Get(grpcwire.HeaderContentType)) {
+		c.fail(codes.Unknown, "backend sent a response that is not gRPC")
+		return
+	}
 	dst := c.w.Header()
-	for k, v := range resp.Header {
-		dst[k] = v
+	copyMetadata(dst, resp.Header)
+	if resp.Header.Get(grpcwire.HeaderStatus) != "" {
+		// Trailers-only: written, not flushed, and the handler returns
+		// with no body, so the client gets a single HEADERS frame that
+		// ends the stream, as the backend sent it.
+		c.w.WriteHeader(http.StatusOK)
+		c.headersSent = true
+		return
 	}
 	c.w.WriteHeader(http.StatusOK)
 	c.headersSent = true
@@ -158,8 +199,44 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 		c.endWith(err)
 		return
 	}
+	if resp.Trailer.Get(grpcwire.HeaderStatus) == "" {
+		c.fail(codes.Internal, "backend ended the stream without a grpc-status")
+		return
+	}
 	for k, v := range resp.Trailer {
-		dst[http.TrailerPrefix+k] = v
+		if len(v) > 0 {
+			dst[http.TrailerPrefix+k] = v
+		}
+	}
+}
+
+// copyMetadata copies a backend's response metadata to dst, minus the
+// connection's own headers.
+func copyMetadata(dst, src http.Header) {
+	for k, v := range src {
+		dst[k] = v
+	}
+	for _, k := range connectionHeaders {
+		delete(dst, k)
+	}
+}
+
+// fromBackendHTTPStatus is how gRPC clients read an HTTP status that
+// isn't 200, per the gRPC spec's HTTP-to-gRPC mapping.
+func fromBackendHTTPStatus(status int) codes.Code {
+	switch status {
+	case http.StatusBadRequest:
+		return codes.Internal
+	case http.StatusUnauthorized:
+		return codes.Unauthenticated
+	case http.StatusForbidden:
+		return codes.PermissionDenied
+	case http.StatusNotFound:
+		return codes.Unimplemented
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return codes.Unavailable
+	default:
+		return codes.Unknown
 	}
 }
 
