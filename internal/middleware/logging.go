@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+
+	"gatekeeper/internal/grpcwire"
 )
 
 // statusRecorder wraps a ResponseWriter to capture the status code
@@ -50,7 +53,11 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter 
 // and validation=<result> when it failed OpenAPI validation
 // (validation=rejected, or validation=report_only when it was forwarded
 // anyway), and auth=<reason> when an introspected token was refused
-// (auth=inactive, auth=insufficient_scope, ...). A
+// (auth=inactive, auth=insufficient_scope, ...), and
+// grpc_status=<code> for a gRPC call (grpc_status=OK,
+// grpc_status=RESOURCE_EXHAUSTED, ...) — whether the backend answered it
+// or the gateway refused it. Only names and codes are logged: never a
+// message payload, and never a metadata value. A
 // proxied WebSocket connection is logged once it closes, as status 101
 // with the connection's whole lifetime as its duration; a request whose
 // connection was reset by an injected fault is logged with "reset" for
@@ -85,6 +92,15 @@ func RequestLogger(logger *log.Logger) Middleware {
 			if a := notes.auth.Load(); a != nil {
 				line += " auth=" + *a
 			}
+			if IsGRPCCall(r.Context()) && !notes.reset.Load() {
+				code := grpcwire.FromHTTPStatus(rec.status)
+				if c := notes.grpcStatus.Load(); c != nil {
+					code = *c
+				} else if rec.status == http.StatusOK {
+					code = codes.OK
+				}
+				line += " grpc_status=" + grpcwire.CodeName(code)
+			}
 			logger.Print(line)
 		})
 	}
@@ -97,6 +113,7 @@ type logNotes struct {
 	fault      atomic.Pointer[string]
 	validation atomic.Pointer[string]
 	auth       atomic.Pointer[string]
+	grpcStatus atomic.Pointer[codes.Code]
 	reset      atomic.Bool
 }
 
@@ -142,5 +159,13 @@ func NoteAuthRefusal(ctx context.Context, reason string) {
 func NoteConnectionReset(ctx context.Context) {
 	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
 		n.reset.Store(true)
+	}
+}
+
+// NoteGRPCStatus records the status a gRPC call ended with, for its log
+// line. Without RequestLogger in the chain it does nothing.
+func NoteGRPCStatus(ctx context.Context, code codes.Code) {
+	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
+		n.grpcStatus.Store(&code)
 	}
 }

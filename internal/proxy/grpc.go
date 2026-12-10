@@ -98,7 +98,10 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 
 	span := trace.SpanFromContext(req.Context())
 	span.SetAttributes(c.rpcAttributes()...)
-	defer func() { c.traceStatus(span) }()
+	defer func() {
+		c.traceStatus(span)
+		middleware.NoteGRPCStatus(req.Context(), c.status)
+	}()
 
 	// A call lives as long as its stream does: the server's read and
 	// write timeouts, meant for ordinary requests, would cut a
