@@ -16,3 +16,4 @@ format: Title, Status, Context, Decision, Consequences.
 11. [Fault injection: decided in the router, injected per backend attempt, off by default](0011-fault-injection.md)
 12. [OpenAPI request validation: kin-openapi, in the router, on a bounded copy of the body](0012-openapi-request-validation.md)
 13. [OAuth2 token introspection: cached by token hash, fail closed by default](0013-oauth2-token-introspection.md)
+14. [gRPC: a transparent, per-route relay with gateway errors as gRPC statuses](0014-grpc-transparent-proxy.md)
