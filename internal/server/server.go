@@ -48,12 +48,14 @@ func New(cfg *config.Config, handler http.Handler, m *metrics.Metrics, logger *l
 	if cfg.TLS.Enabled && cfg.TLS.HSTS.Enabled {
 		handler = hsts(cfg.TLS.HSTS.HeaderValue(), handler)
 	}
+	h2 := cfg.Server.HTTP2.WithDefaults(cfg.Server)
 	s.main = &http.Server{
-		Addr:         cfg.Server.ListenAddr,
-		Handler:      handler,
-		ReadTimeout:  cfg.Server.ReadTimeout.Duration,
-		WriteTimeout: cfg.Server.WriteTimeout.Duration,
-		IdleTimeout:  cfg.Server.IdleTimeout.Duration,
+		Addr:           cfg.Server.ListenAddr,
+		Handler:        handler,
+		ReadTimeout:    cfg.Server.ReadTimeout.Duration,
+		WriteTimeout:   cfg.Server.WriteTimeout.Duration,
+		IdleTimeout:    cfg.Server.IdleTimeout.Duration,
+		MaxHeaderBytes: h2.MaxHeaderListSize,
 	}
 	if !cfg.TLS.Enabled {
 		return s, nil
@@ -69,6 +71,9 @@ func New(cfg *config.Config, handler http.Handler, m *metrics.Metrics, logger *l
 	}
 	s.certs = certs
 	s.main.TLSConfig = tlsCfg
+	if err := configureHTTP2(s.main, h2); err != nil {
+		return nil, err
+	}
 	// net/http reports failed handshakes only through ErrorLog; tap it to
 	// count them by reason, then log them as before.
 	s.main.ErrorLog = log.New(&handshakeErrorTap{metrics: m, out: logger}, "", 0)
@@ -104,6 +109,9 @@ func newTLSConfig(cfg config.TLSConfig, certs *CertReloader, m *metrics.Metrics)
 		CipherSuites:   suites,
 		GetCertificate: certs.GetCertificate,
 		ClientAuth:     cfg.ClientAuthType(),
+		// HTTP/2 first, so gRPC clients (which require it) and browsers
+		// get it, with HTTP/1.1 for everything else.
+		NextProtos: []string{alpnHTTP2, alpnHTTP11},
 	}
 	if cfg.ClientCAFile != "" {
 		pool, err := LoadCertPool(cfg.ClientCAFile)
