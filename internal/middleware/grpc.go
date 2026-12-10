@@ -5,11 +5,13 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 
 	"gatekeeper/internal/grpcwire"
+	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/tracing"
 )
 
@@ -43,13 +45,18 @@ func IsGRPCCall(ctx context.Context) bool {
 //
 // It runs right inside the tracing handler, before access control, so
 // even a blocked address gets a gRPC answer.
-func GRPCErrors(isGRPC func(*http.Request) bool) Middleware {
+func GRPCErrors(isGRPC func(*http.Request) bool, opts ...GRPCErrorsOption) Middleware {
+	var o grpcErrorsOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !grpcwire.IsGRPC(r) || isGRPC == nil || !isGRPC(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
+			start := time.Now()
 			service, method, _ := grpcwire.SplitMethod(r.URL.Path)
 			span := trace.SpanFromContext(r.Context())
 			span.SetAttributes(
@@ -66,9 +73,37 @@ func GRPCErrors(isGRPC func(*http.Request) bool) Middleware {
 				if grpcwire.IsServerError(code) {
 					tracing.Fail(span, grpcwire.CodeName(code))
 				}
+				o.record(r, code, time.Since(start))
 			}
 		})
 	}
+}
+
+// GRPCErrorsOption configures GRPCErrors.
+type GRPCErrorsOption func(*grpcErrorsOptions)
+
+type grpcErrorsOptions struct {
+	metrics *metrics.Metrics
+	labels  func(*http.Request) (route, service, method string)
+}
+
+// WithGRPCRefusalMetrics counts the calls the gateway refuses (access
+// control, auth, the rate limiter, no route) in the gRPC request
+// metrics, next to the calls the relay saw through. labels gives the
+// route, service, and method labels for a call — normally the router's
+// GRPCMetricLabels, so both kinds of call share their series.
+func WithGRPCRefusalMetrics(m *metrics.Metrics, labels func(*http.Request) (route, service, method string)) GRPCErrorsOption {
+	return func(o *grpcErrorsOptions) { o.metrics, o.labels = m, labels }
+}
+
+// record counts a refused call, when WithGRPCRefusalMetrics is set.
+func (o *grpcErrorsOptions) record(r *http.Request, code codes.Code, took time.Duration) {
+	if o.metrics == nil || o.labels == nil {
+		return
+	}
+	route, service, method := o.labels(r)
+	o.metrics.GRPCRequests.WithLabelValues(route, service, method, grpcwire.CodeName(code)).Inc()
+	o.metrics.GRPCDuration.WithLabelValues(route, service, method).Observe(took.Seconds())
 }
 
 // grpcErrorWriter turns an HTTP error response into a trailers-only gRPC

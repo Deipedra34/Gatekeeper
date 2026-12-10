@@ -174,6 +174,20 @@ func (r *Router) GRPCCallFor(req *http.Request) bool {
 	return rt == nil || rt.grpc != nil
 }
 
+// GRPCMetricLabels returns the route, service, and method labels a gRPC
+// call on req is reported under: its route's label ("unmatched" without
+// one) and its service and method names, bounded per route (see
+// MaxMethodLabels).
+func (r *Router) GRPCMetricLabels(req *http.Request) (route, service, method string) {
+	route = "unmatched"
+	if rt := r.match(req); rt != nil {
+		route = rt.label
+	}
+	service, method, _ = grpcwire.SplitMethod(req.URL.Path)
+	service, method = r.grpcHub.metricLabels(route, service, method)
+	return route, service, method
+}
+
 // GRPCRateLimitFor returns the per-method rate limit that replaces the
 // client's tier limit for req, if req is a gRPC call whose grpc.methods
 // entry sets one: key names that entry ("<route> <method or service>"),
