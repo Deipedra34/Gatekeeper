@@ -30,6 +30,9 @@ type grpcCall struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
+	// method is the grpc.methods entry for the call; nil if none.
+	method *grpcMethod
+
 	// deadlineAt is when the call must be done by.
 	deadlineAt time.Time
 
@@ -57,7 +60,8 @@ var errCallEnded = errors.New("proxy: gRPC call ended")
 func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) {
 	ctx, cancel := context.WithCancelCause(req.Context())
 	defer cancel(errCallEnded)
-	c := &grpcCall{r: r, rt: rt, w: w, req: req, ctx: ctx, cancel: cancel}
+	c := &grpcCall{r: r, rt: rt, w: w, req: req, ctx: ctx, cancel: cancel,
+		method: rt.grpc.override(req.URL.Path)}
 
 	// A call lives as long as its stream does: the server's read and
 	// write timeouts, meant for ordinary requests, would cut a
@@ -107,8 +111,23 @@ func (c *grpcCall) deadline(now time.Time) (deadline time.Time, cause, err error
 	return deadline, cause, nil
 }
 
-// callTimeout is the gateway's timeout for this call; 0 for none.
-func (c *grpcCall) callTimeout() time.Duration { return c.rt.grpc.timeout }
+// callTimeout is the gateway's timeout for this call, the method's
+// override first; 0 for none.
+func (c *grpcCall) callTimeout() time.Duration {
+	if c.method != nil && c.method.timeout > 0 {
+		return c.method.timeout
+	}
+	return c.rt.grpc.timeout
+}
+
+// maxMessageBytes is the call's message size limit, the method's
+// override first.
+func (c *grpcCall) maxMessageBytes() int64 {
+	if c.method != nil && c.method.maxMessage > 0 {
+		return c.method.maxMessage
+	}
+	return c.rt.grpc.maxMessageBytes
+}
 
 func (c *grpcCall) serve() {
 	b, err := c.rt.pool.Pick(c.req, nil, nil)
@@ -144,7 +163,7 @@ func (c *grpcCall) serve() {
 // the stream too. A broken client stream ends the call.
 func (c *grpcCall) relayRequest(pw *io.PipeWriter) {
 	st, err := grpcwire.Relay(pw, c.req.Body, grpcwire.RelayOptions{
-		MaxMessageBytes: c.rt.grpc.maxMessageBytes,
+		MaxMessageBytes: c.maxMessageBytes(),
 		OnMessage: func(int64) error {
 			c.recvMsgs.Add(1)
 			return nil
@@ -235,7 +254,7 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 	_ = rc.Flush()
 
 	st, err := grpcwire.Relay(c.w, resp.Body, grpcwire.RelayOptions{
-		MaxMessageBytes: c.rt.grpc.maxMessageBytes,
+		MaxMessageBytes: c.maxMessageBytes(),
 		OnMessage: func(int64) error {
 			c.sentMsgs.Add(1)
 			return nil

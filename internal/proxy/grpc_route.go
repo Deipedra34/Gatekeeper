@@ -21,6 +21,21 @@ type grpcSettings struct {
 	maxStreamsPerClient int
 	messageRate         *config.MessageRate
 	allowReflection     bool
+
+	// methods and services hold the per-method overrides, by method path
+	// and by service name.
+	methods  map[string]*grpcMethod
+	services map[string]*grpcMethod
+}
+
+// grpcMethod is one grpc.methods entry, compiled.
+type grpcMethod struct {
+	selector    string
+	timeout     time.Duration
+	rateLimit   *config.TierLimit
+	retry       bool
+	maxMessage  int64
+	messageRate *config.MessageRate
 }
 
 // newGRPCSettings compiles rt's grpc section; nil if it isn't a gRPC
@@ -40,8 +55,37 @@ func newGRPCSettings(rt config.Route) *grpcSettings {
 		maxStreamsPerClient: g.MaxConcurrentStreamsPerClient,
 		messageRate:         g.StreamMessageRate,
 		allowReflection:     g.AllowReflection,
+		methods:             map[string]*grpcMethod{},
+		services:            map[string]*grpcMethod{},
+	}
+	for _, m := range g.Methods {
+		cm := &grpcMethod{
+			selector:    m.Selector(),
+			timeout:     m.Timeout.Duration,
+			rateLimit:   m.RateLimit,
+			retry:       m.RetryOnUnavailable,
+			maxMessage:  int64(m.MaxMessageBytes),
+			messageRate: m.StreamMessageRate,
+		}
+		if m.Method != "" {
+			s.methods[m.Method] = cm
+		} else {
+			s.services[m.Service] = cm
+		}
 	}
 	return s
+}
+
+// override returns the grpc.methods entry for the call to path: the
+// method's own, else its service's, else nil.
+func (s *grpcSettings) override(path string) *grpcMethod {
+	if m, ok := s.methods[path]; ok {
+		return m
+	}
+	if svc, _, ok := splitMethod(path); ok {
+		return s.services[svc]
+	}
+	return nil
 }
 
 // splitMethod splits a gRPC request path, "/pkg.Service/Method", into
