@@ -263,6 +263,11 @@ func (c *grpcCall) serveOnce(body io.Reader) {
 	pr, pw := io.Pipe()
 	go c.relayRequest(pw, body)
 	defer pr.Close()
+	// The transport notices the call's end only when it next reads the
+	// request: on a quiet stream that is never, so the read is ended for
+	// it. The call then ends with the reason (idle, shut down, ...).
+	stop := context.AfterFunc(c.ctx, func() { _ = pr.CloseWithError(context.Cause(c.ctx)) })
+	defer stop()
 
 	resp, err := c.roundTrip(b, pr)
 	if err != nil {
