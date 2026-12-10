@@ -1,0 +1,20 @@
+// The demo echo service. The Go server doesn't need code generated from
+// this file (see echo.go); it's here for grpcurl's -proto flag and as
+// documentation. Reflection serves the same description.
+syntax = "proto3";
+
+package echo.v1;
+
+import "google/protobuf/wrappers.proto";
+
+option go_package = "gatekeeper/examples/grpc-echo/echo";
+
+service Echo {
+  // Say answers with the request's text, prefixed with "echo: ".
+  rpc Say(google.protobuf.StringValue) returns (google.protobuf.StringValue);
+  // Split streams the request's text back one word per message.
+  rpc Split(google.protobuf.StringValue) returns (stream google.protobuf.StringValue);
+  // Chat answers every message the client sends with "echo: " and the
+  // message, until the client closes its side.
+  rpc Chat(stream google.protobuf.StringValue) returns (stream google.protobuf.StringValue);
+}
