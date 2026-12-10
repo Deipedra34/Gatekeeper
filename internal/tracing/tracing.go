@@ -138,6 +138,13 @@ const (
 	AttrValidationReason    = attribute.Key("gatekeeper.validation.reason")
 	AttrValidationOperation = attribute.Key("gatekeeper.validation.operation")
 
+	// RPC semantic conventions, set on gRPC calls' server and
+	// backend.attempt spans: rpc.system is always "grpc".
+	AttrRPCSystem         = attribute.Key("rpc.system")
+	AttrRPCService        = attribute.Key("rpc.service")
+	AttrRPCMethod         = attribute.Key("rpc.method")
+	AttrRPCGRPCStatusCode = attribute.Key("rpc.grpc.status_code")
+
 	AttrWSRejectReason = attribute.Key("gatekeeper.websocket.reject_reason")
 	AttrWSCloseReason  = attribute.Key("gatekeeper.websocket.close_reason")
 )

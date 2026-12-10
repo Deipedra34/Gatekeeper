@@ -12,12 +12,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/middleware"
+	"gatekeeper/internal/tracing"
 )
 
 // grpcCall is one gRPC call being relayed through a gRPC route.
@@ -54,6 +57,18 @@ type grpcCall struct {
 
 	// lastActive is when a message last crossed the call (unix nanos).
 	lastActive atomic.Int64
+
+	// status is the call's final status, once statusSet.
+	status    codes.Code
+	statusSet bool
+
+	// service and method name the call ("echo.v1.Echo", "Say").
+	service, methodName string
+
+	// attempt numbers the call's backend attempts, and attemptSpan is the
+	// current one's client span.
+	attempt     int
+	attemptSpan trace.Span
 }
 
 // errCallEnded is the cause a call's context gets when the relay is done
@@ -76,6 +91,11 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	// The route's (or the split variant's) transport: its pool, breakers,
 	// and retry policy.
 	c.t = rt.proxy.Transport.(*retryTransport)
+	c.service, c.methodName, _ = splitMethod(req.URL.Path)
+
+	span := trace.SpanFromContext(req.Context())
+	span.SetAttributes(c.rpcAttributes()...)
+	defer func() { c.traceStatus(span) }()
 
 	// A call lives as long as its stream does: the server's read and
 	// write timeouts, meant for ordinary requests, would cut a
@@ -259,12 +279,57 @@ func (c *grpcCall) use(b *lb.Backend) (done func()) {
 		stopDrain()
 		release()
 		c.releaseBreaker()
+		if s := c.attemptSpan; s != nil {
+			c.attemptSpan = nil
+			if c.statusSet {
+				s.SetAttributes(tracing.AttrRPCGRPCStatusCode.Int(int(c.status)))
+			}
+			s.End()
+		}
 	}
 }
 
-// roundTrip sends the call to b with body as its messages.
+// roundTrip sends the call to b with body as its messages, in a
+// backend.attempt client span that lasts as long as the attempt (see
+// use) and whose trace context the backend gets in the call's metadata.
 func (c *grpcCall) roundTrip(b *lb.Backend, body io.Reader) (*http.Response, error) {
-	return b.Settings().Transport.RoundTrip(c.outgoing(c.ctx, b, body))
+	c.attempt++
+	ctx, span := tracing.Start(c.ctx, tracing.SpanBackendAttempt,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(append(c.rpcAttributes(),
+			tracing.AttrHTTPRoute.String(c.rt.label),
+			tracing.AttrBackend.String(b.Label()),
+			tracing.AttrAttempt.Int(c.attempt),
+			tracing.AttrRetry.Bool(c.attempt > 1))...))
+	c.attemptSpan = span
+	out := c.outgoing(ctx, b, body)
+	tracing.Inject(ctx, out.Header)
+	resp, err := b.Settings().Transport.RoundTrip(out)
+	if err != nil {
+		errType := tracing.ErrorType(err)
+		span.SetAttributes(tracing.AttrErrorType.String(errType))
+		tracing.Fail(span, errType)
+	}
+	return resp, err
+}
+
+// rpcAttributes are the RPC semantic-convention attributes of the call.
+func (c *grpcCall) rpcAttributes() []attribute.KeyValue {
+	return []attribute.KeyValue{
+		tracing.AttrRPCSystem.String("grpc"),
+		tracing.AttrRPCService.String(c.service),
+		tracing.AttrRPCMethod.String(c.methodName),
+	}
+}
+
+// traceStatus records the call's final status on span. Per the RPC
+// semantic conventions, a server span is an error only for the codes
+// that mean the server failed, not the client.
+func (c *grpcCall) traceStatus(span trace.Span) {
+	span.SetAttributes(tracing.AttrRPCGRPCStatusCode.Int(int(c.status)))
+	if grpcwire.IsServerError(c.status) {
+		tracing.Fail(span, grpcwire.CodeName(c.status))
+	}
 }
 
 // attemptFailed answers the call after the attempt on b failed with err
@@ -376,6 +441,7 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 		// ends the stream, as the backend sent it.
 		c.w.WriteHeader(http.StatusOK)
 		c.headersSent = true
+		c.setStatusFrom(resp.Header)
 		return
 	}
 	c.w.WriteHeader(http.StatusOK)
@@ -406,6 +472,24 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 			dst[http.TrailerPrefix+k] = v
 		}
 	}
+	c.setStatusFrom(resp.Trailer)
+}
+
+// setStatus records the status the call ended with, for its span, metrics,
+// and log line; the first one recorded stands.
+func (c *grpcCall) setStatus(code codes.Code) {
+	if !c.statusSet {
+		c.status, c.statusSet = code, true
+	}
+}
+
+// setStatusFrom records the grpc-status a backend sent in h.
+func (c *grpcCall) setStatusFrom(h http.Header) {
+	if code, ok := grpcwire.ParseCode(h.Get(grpcwire.HeaderStatus)); ok {
+		c.setStatus(code)
+		return
+	}
+	c.setStatus(codes.Unknown)
 }
 
 // copyMetadata copies a backend's response metadata to dst, minus the
@@ -559,6 +643,7 @@ func (c *grpcCall) end(cause error) {
 // fail ends the call with code: as a trailers-only response if nothing
 // has been sent yet, as trailers otherwise.
 func (c *grpcCall) fail(code codes.Code, msg string) {
+	c.setStatus(code)
 	if c.headersSent {
 		grpcwire.SetTrailerStatus(c.w.Header(), code, msg)
 		return

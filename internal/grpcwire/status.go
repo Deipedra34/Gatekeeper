@@ -86,6 +86,17 @@ func CodeName(c codes.Code) string {
 	return strconv.Itoa(int(c))
 }
 
+// IsServerError reports whether c means the server side failed rather
+// than the client, which is when the RPC semantic conventions mark a
+// server span as an error.
+func IsServerError(c codes.Code) bool {
+	switch c {
+	case codes.Unknown, codes.DeadlineExceeded, codes.Unimplemented, codes.Internal, codes.Unavailable, codes.DataLoss:
+		return true
+	}
+	return false
+}
+
 // ParseCode reads a grpc-status value. ok is false if it isn't a number.
 func ParseCode(s string) (codes.Code, bool) {
 	n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)

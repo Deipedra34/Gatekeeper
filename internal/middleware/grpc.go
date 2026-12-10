@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+
 	"gatekeeper/internal/grpcwire"
+	"gatekeeper/internal/tracing"
 )
 
 // maxGRPCErrorMessage bounds the grpc-message taken from an error body.
@@ -46,9 +50,23 @@ func GRPCErrors(isGRPC func(*http.Request) bool) Middleware {
 				next.ServeHTTP(w, r)
 				return
 			}
+			service, method, _ := grpcwire.SplitMethod(r.URL.Path)
+			span := trace.SpanFromContext(r.Context())
+			span.SetAttributes(
+				tracing.AttrRPCSystem.String("grpc"),
+				tracing.AttrRPCService.String(service),
+				tracing.AttrRPCMethod.String(method),
+			)
 			gw := &grpcErrorWriter{ResponseWriter: w}
 			next.ServeHTTP(gw, r.WithContext(context.WithValue(r.Context(), grpcCallKey{}, true)))
-			gw.finish()
+			if code, ok := gw.finish(); ok {
+				// A call the gateway refused never reached the relay,
+				// which records the status of the others.
+				span.SetAttributes(tracing.AttrRPCGRPCStatusCode.Int(int(code)))
+				if grpcwire.IsServerError(code) {
+					tracing.Fail(span, grpcwire.CodeName(code))
+				}
+			}
 		})
 	}
 }
@@ -104,14 +122,17 @@ func (w *grpcErrorWriter) Flush() {
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (w *grpcErrorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// finish writes the trailers-only response for an intercepted error.
-func (w *grpcErrorWriter) finish() {
+// finish writes the trailers-only response for an intercepted error,
+// and returns its code; ok is false when nothing was intercepted.
+func (w *grpcErrorWriter) finish() (code codes.Code, ok bool) {
 	if !w.intercepted {
-		return
+		return codes.OK, false
 	}
 	msg := strings.TrimSpace(w.body.String())
 	if msg == "" {
 		msg = http.StatusText(w.status)
 	}
-	grpcwire.WriteTrailersOnly(w.ResponseWriter, grpcwire.FromHTTPStatus(w.status), msg)
+	code = grpcwire.FromHTTPStatus(w.status)
+	grpcwire.WriteTrailersOnly(w.ResponseWriter, code, msg)
+	return code, true
 }
