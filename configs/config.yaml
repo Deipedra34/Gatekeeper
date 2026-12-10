@@ -10,6 +10,18 @@ server:
   read_timeout: 10s
   write_timeout: 10s
   idle_timeout: 60s
+  # HTTP/2 on the main listener. Over TLS, clients negotiate it with ALPN
+  # ("h2", falling back to "http/1.1"), and gRPC needs it. Every field is
+  # optional; the defaults are shown.
+  # http2:
+  #   allow_h2c: false              # cleartext HTTP/2 without TLS (local
+  #                                 # development only; not with tls.enabled)
+  #   max_concurrent_streams: 250   # streams per client connection
+  #   max_header_list_size: 1048576 # bytes (also caps HTTP/1.1 headers)
+  #   max_read_frame_size: 1048576  # 16 KiB .. 16 MiB - 1
+  #   idle_timeout: 60s             # default: server.idle_timeout
+  #   drain_timeout: 5s             # gRPC streams left open after a
+  #                                 # shutdown's GOAWAY end with UNAVAILABLE
 
 # storage.backend selects where rate-limit counters live:
 #   memory - a mutex-protected map, local to this process. Simplest,
@@ -372,6 +384,52 @@ cors:
 #     max_body_bytes: 1048576           # default 1 MiB; larger bodies are invalid
 #     max_json_depth: 32                # default; deeper JSON is invalid without being decoded
 #     timeout: 100ms                    # default; a slower check is invalid
+#
+# A route can proxy gRPC (see README.md's "gRPC"): unary, server-streaming,
+# client-streaming, and bidirectional calls are relayed frame by frame,
+# without the .proto. Routes without a grpc section, or with enabled:
+# false, are proxied exactly as before. Auth (API key from metadata, JWT,
+# mTLS, introspection from the authorization metadata), access control,
+# rate limiting (one token per call), load balancing (a stream stays on
+# its backend), circuit breakers, traffic splitting, fault injection, and
+# tracing all apply. Response caching, transformations, and OpenAPI
+# validation never do: a gRPC route can't set them. Gateway errors reach
+# the client as gRPC statuses (RESOURCE_EXHAUSTED for a rate limit,
+# UNAUTHENTICATED, PERMISSION_DENIED, UNAVAILABLE for no healthy backend or
+# an open circuit). Calls are never retried, except as methods[].
+# retry_on_unavailable allows.
+#   - target: "https://grpc.internal:8443"  # https: backend_tls applies
+#     # path_prefix and host still work; grpc.match can replace them.
+#     grpc:
+#       enabled: false               # default
+#       match:                       # an exact method beats a service, which
+#         - service: echo.v1.Echo    # beats a prefix (longest first)
+#         - method: /billing.v1.Billing/GetInvoice
+#         - prefix: /inventory.v1.
+#       backend_h2c: false           # allow http:// targets (cleartext HTTP/2)
+#       max_message_bytes: 4194304   # per message, each way (default 4 MiB)
+#       timeout: 0s                  # deadline on every call (default: none;
+#                                    # the client's grpc-timeout still applies)
+#       max_stream_duration: 1h      # default 1h
+#       stream_idle_timeout: 5m      # no message either way (default 5m)
+#       max_concurrent_streams: 0    # calls open on the route (0: no cap)
+#       max_concurrent_streams_per_client: 0
+#       stream_message_rate:         # messages a client sends per call
+#         messages_per_second: 50    # (default: no limit)
+#         burst: 100
+#       allow_reflection: false      # default: reflection gets UNIMPLEMENTED
+#       methods:                     # per method (or service) overrides
+#         - method: /echo.v1.Echo/Say
+#           timeout: 2s
+#           rate_limit: {requests_per_second: 100, burst: 200}
+#           retry_on_unavailable: true   # unary and idempotent only
+#         - service: echo.v1.Echo
+#           max_message_bytes: 1048576
+#           stream_message_rate: {messages_per_second: 10, burst: 20}
+#     health_check:                  # grpc.health.v1 probes
+#       enabled: true
+#       type: grpc                   # http (default) or grpc
+#       grpc_service: ""             # "" asks about the whole server
 routes:
   - path_prefix: "/ws"
     target: "http://localhost:9000"
