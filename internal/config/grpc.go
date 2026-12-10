@@ -85,6 +85,48 @@ type RouteGRPC struct {
 	// without reflection. A route that allows it also receives reflection
 	// calls its match rules don't name.
 	AllowReflection bool `yaml:"allow_reflection"`
+
+	// Methods overrides the route's settings for one method or service.
+	// An entry for a method beats one for its service.
+	Methods []GRPCMethod `yaml:"methods"`
+}
+
+// GRPCMethod overrides a gRPC route's settings for the calls of one
+// method (Method) or of every method of one service (Service); exactly
+// one of the two is set. Unset fields keep the route's settings.
+type GRPCMethod struct {
+	Service string `yaml:"service"`
+	Method  string `yaml:"method"`
+
+	// Timeout replaces the route's grpc.timeout for these calls.
+	Timeout Duration `yaml:"timeout"`
+
+	// RateLimit replaces the client's tier limit for these calls: each
+	// call costs one token from a bucket of this size kept per client
+	// and per entry, instead of from the client's tier bucket.
+	RateLimit *TierLimit `yaml:"rate_limit,omitempty"`
+
+	// RetryOnUnavailable retries a call that failed with UNAVAILABLE
+	// before the backend sent any response, on another backend, under
+	// proxy.retry's attempts and backoff. Only for unary methods whose
+	// calls are safe to repeat: the gateway buffers the request message
+	// to replay it. Calls that turn out to send more than one message
+	// are never retried. Defaults to false.
+	RetryOnUnavailable bool `yaml:"retry_on_unavailable"`
+
+	// MaxMessageBytes replaces grpc.max_message_bytes.
+	MaxMessageBytes int `yaml:"max_message_bytes"`
+
+	// StreamMessageRate replaces grpc.stream_message_rate.
+	StreamMessageRate *MessageRate `yaml:"stream_message_rate,omitempty"`
+}
+
+// Selector is the method path or service name the entry applies to.
+func (m GRPCMethod) Selector() string {
+	if m.Method != "" {
+		return m.Method
+	}
+	return m.Service
 }
 
 // GRPCMatch is one routing rule: exactly one of Service, Method, and
@@ -207,7 +249,42 @@ func (r Route) validateGRPC() error {
 	if err := g.StreamMessageRate.validate("grpc.stream_message_rate"); err != nil {
 		return err
 	}
+	seenMethods := map[string]bool{}
+	for j, m := range g.Methods {
+		where := fmt.Sprintf("grpc.methods[%d]", j)
+		if err := m.validate(where); err != nil {
+			return err
+		}
+		if seenMethods[m.Selector()] {
+			return fmt.Errorf("%s: %s is listed twice", where, m.Selector())
+		}
+		seenMethods[m.Selector()] = true
+	}
 	return r.validateGRPCTargets()
+}
+
+func (m GRPCMethod) validate(where string) error {
+	switch {
+	case (m.Service == "") == (m.Method == ""):
+		return fmt.Errorf("%s: set exactly one of service and method", where)
+	case m.Service != "":
+		if err := validServiceName(m.Service); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+	default:
+		if err := validMethodPath(m.Method); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+	}
+	switch {
+	case m.Timeout.Duration < 0:
+		return fmt.Errorf("%s.timeout must be >= 0", where)
+	case m.MaxMessageBytes < 0 || m.MaxMessageBytes > maxGRPCMessageBytes:
+		return fmt.Errorf("%s.max_message_bytes must be between 1 and %d", where, maxGRPCMessageBytes)
+	case m.RateLimit != nil && (m.RateLimit.RequestsPerSecond <= 0 || m.RateLimit.Burst <= 0):
+		return fmt.Errorf("%s.rate_limit.requests_per_second and burst must be > 0", where)
+	}
+	return m.StreamMessageRate.validate(where + ".stream_message_rate")
 }
 
 // validateGRPCTargets checks every backend's scheme: https://, or http://
