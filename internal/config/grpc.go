@@ -220,6 +220,9 @@ func (c *Config) applyGRPCDefaults() {
 
 // validateGRPC checks the route's grpc section, if it is enabled.
 func (r Route) validateGRPC() error {
+	if r.HealthCheck.Type == HealthCheckGRPC && !r.GRPCEnabled() {
+		return fmt.Errorf("health_check.type grpc needs grpc.enabled: true")
+	}
 	if !r.GRPCEnabled() {
 		return nil
 	}

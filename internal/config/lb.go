@@ -17,6 +17,12 @@ const (
 	LBConsistentHash     = "consistent_hash"
 )
 
+// Health check types for HealthCheckConfig.Type.
+const (
+	HealthCheckHTTP = "http"
+	HealthCheckGRPC = "grpc"
+)
+
 // Defaults for a route's backend pool.
 const (
 	DefaultDrainTimeout          = 30 * time.Second
@@ -49,6 +55,16 @@ type BackendConfig struct {
 // fails.
 type HealthCheckConfig struct {
 	Enabled bool `yaml:"enabled"`
+
+	// Type is how backends are probed: "http" (the default), a GET of
+	// Path, or "grpc", the standard gRPC health checking protocol
+	// (grpc.health.v1.Health/Check), for gRPC routes. A grpc probe passes
+	// when the backend answers SERVING.
+	Type string `yaml:"type"`
+
+	// GRPCService is the service a grpc probe asks about; empty (the
+	// default) asks about the server as a whole.
+	GRPCService string `yaml:"grpc_service"`
 
 	// Path is requested with GET on each backend. Defaults to "/health".
 	Path string `yaml:"path"`
@@ -220,6 +236,15 @@ func (r Route) validateBackends() error {
 
 	if r.HealthCheck.Enabled {
 		h := r.HealthCheck.WithDefaults()
+		switch h.Type {
+		case "", HealthCheckHTTP:
+			if h.GRPCService != "" {
+				return fmt.Errorf("health_check.grpc_service only applies to health_check.type grpc")
+			}
+		case HealthCheckGRPC:
+		default:
+			return fmt.Errorf("health_check.type must be http or grpc, got %q", h.Type)
+		}
 		switch {
 		case !strings.HasPrefix(h.Path, "/"):
 			return fmt.Errorf("health_check.path must start with /")

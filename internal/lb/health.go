@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"gatekeeper/internal/config"
 	"gatekeeper/internal/metrics"
 )
 
@@ -69,6 +70,9 @@ func (hc *healthChecker) probe(ctx context.Context, b *Backend) bool {
 	cfg := hc.pool.cfg.HealthCheck
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout.Duration)
 	defer cancel()
+	if cfg.Type == config.HealthCheckGRPC {
+		return probeGRPC(ctx, b, cfg.GRPCService, cfg.Timeout.Duration)
+	}
 
 	u := *b.Target()
 	u.Path = strings.TrimSuffix(u.Path, "/") + cfg.Path
