@@ -19,8 +19,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/grpcwire"
+	"gatekeeper/internal/ratelimiter/store"
 )
 
 // namedBackend answers every call, whatever its method, with its name
@@ -273,4 +275,24 @@ func TestGRPC_MalformedTimeoutIsRejected(t *testing.T) {
 	resp = rawGRPC(t, c, url+"/test.Echo/Unary", http.Header{"Grpc-Timeout": {"5S"}}, []byte("x"))
 	code, _ = grpcStatusOf(resp)
 	assert.Equal(t, "0", code)
+}
+
+// Even with cache enabled on the route, gRPC calls are never cached.
+func TestGRPC_CallsAreNeverCached(t *testing.T) {
+	checkLeaks(t)
+	var calls atomic.Int32
+	be := startGRPCBackend(t, map[string]grpcHandler{"/test.Echo/Who": nameEcho("backend", &calls)})
+	rt := grpcRoute(be.target())
+	rt.Cache = config.RouteCache{Enabled: boolPtr(true), TTL: config.Duration{Duration: time.Minute}}
+	st := store.NewMemoryStore()
+	t.Cleanup(func() { st.Close() })
+	r, err := NewRouter([]config.Route{rt}, config.ProxyConfig{}, nil, cache.New(st))
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+	cc := startGRPCGateway(t, r)
+	for i := 0; i < 3; i++ {
+		_, err := unary(testCtx(t), cc, "/test.Echo/Who", []byte("same"))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(3), calls.Load(), "every call reached the backend")
 }
