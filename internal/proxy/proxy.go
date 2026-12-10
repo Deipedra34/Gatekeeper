@@ -287,7 +287,10 @@ func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*
 				return lb.Settings{}, err
 			}
 			var transport http.RoundTripper = http.DefaultTransport
-			if tlsCfg != nil {
+			if rt.GRPCEnabled() {
+				// gRPC needs HTTP/2 end to end, whatever the TLS settings.
+				transport = newGRPCTransport(tlsCfg, rt.GRPC.BackendH2C)
+			} else if tlsCfg != nil {
 				// Only the innermost transport changes, so retries,
 				// timeouts, and the circuit breaker wrap TLS backends
 				// exactly as plain ones.
