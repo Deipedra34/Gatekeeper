@@ -31,6 +31,11 @@ type grpcCall struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
+	// backend is the one the call went to; reported is set once its
+	// outcome was reported to the backend's health check.
+	backend  *lb.Backend
+	reported bool
+
 	// method is the grpc.methods entry for the call; nil if none.
 	method *grpcMethod
 
@@ -139,12 +144,25 @@ func (c *grpcCall) maxMessageBytes() int64 {
 	return c.rt.grpc.maxMessageBytes
 }
 
+// serve picks the call's backend and relays the call to it. A backend is
+// picked per call, by the route's lb_strategy, and the call then stays on
+// it for its whole life: every message of a stream goes to the same
+// backend, which counts the call as in flight (least_connections sees
+// it) until it ends.
 func (c *grpcCall) serve() {
 	b, err := c.rt.pool.Pick(c.req, nil, nil)
 	if err != nil {
 		c.fail(codes.Unavailable, "no healthy backend available")
 		return
 	}
+	c.backend = b
+	release := b.Acquire()
+	defer release()
+	// A backend a reload removed drains: its calls get the route's
+	// drain_timeout to finish, then end with UNAVAILABLE, and their
+	// clients reconnect elsewhere.
+	stopDrain := context.AfterFunc(b.Context(), func() { c.cancel(errBackendDrained) })
+	defer stopDrain()
 
 	// The client's messages go to the backend through a pipe, fed as they
 	// arrive: the backend's response can start (and stream) before the
@@ -161,6 +179,7 @@ func (c *grpcCall) serve() {
 		}
 		code, msg := backendErrorStatus(err)
 		log.Printf("proxy: gRPC backend %s failed %s before answering: %v", b.Label(), c.req.URL.Path, err)
+		c.report(false)
 		c.fail(code, msg)
 		return
 	}
@@ -245,13 +264,16 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 		// Not a gRPC answer at all: a proxy or load balancer in front of
 		// the backend replied. The spec says how clients read those.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		c.report(resp.StatusCode < 500)
 		c.fail(fromBackendHTTPStatus(resp.StatusCode), "backend answered HTTP "+strconv.Itoa(resp.StatusCode))
 		return
 	}
 	if !grpcwire.IsGRPCContentType(resp.Header.Get(grpcwire.HeaderContentType)) {
+		c.report(false)
 		c.fail(codes.Unknown, "backend sent a response that is not gRPC")
 		return
 	}
+	c.report(!backendFailed(resp.Header.Get(grpcwire.HeaderStatus)))
 	dst := c.w.Header()
 	copyMetadata(dst, resp.Header)
 	if resp.Header.Get(grpcwire.HeaderStatus) != "" {
@@ -321,6 +343,35 @@ func fromBackendHTTPStatus(status int) codes.Code {
 	}
 }
 
+// errBackendDrained ends the calls still running on a backend whose
+// drain timeout ran out after a reload removed it.
+var errBackendDrained = errors.New("backend removed from the route")
+
+// backendFailed reports whether a backend's response status (empty for
+// a normal response with messages to come) says the backend itself is in
+// trouble: UNAVAILABLE, INTERNAL, or DATA_LOSS before it sent anything.
+// Application errors (NOT_FOUND, INVALID_ARGUMENT, ...) don't.
+func backendFailed(status string) bool {
+	if status == "" {
+		return false
+	}
+	code, _ := grpcwire.ParseCode(status)
+	return code == codes.Unavailable || code == codes.Internal || code == codes.DataLoss
+}
+
+// report records with the call's backend whether it answered: once per
+// call, as soon as its response starts. A stream that went on to run for
+// an hour was a success the moment the backend took it, so long-lived
+// streams never count against a backend, and a client cancelling never
+// counts at all.
+func (c *grpcCall) report(success bool) {
+	if c.reported || c.backend == nil {
+		return
+	}
+	c.reported = true
+	c.rt.pool.Report(c.backend, success)
+}
+
 // endWith ends the call after the response relay failed with err.
 func (c *grpcCall) endWith(err error) {
 	if cause := context.Cause(c.ctx); c.ctx.Err() != nil && !errors.Is(cause, errCallEnded) {
@@ -382,6 +433,8 @@ func (c *grpcCall) end(cause error) {
 	switch {
 	case errors.As(cause, &tooLarge):
 		c.fail(codes.ResourceExhausted, "request message larger than the gateway allows")
+	case errors.Is(cause, errBackendDrained):
+		c.fail(codes.Unavailable, errBackendDrained.Error())
 	case errors.Is(cause, errMessageRate):
 		c.fail(codes.ResourceExhausted, errMessageRate.Error())
 	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration):
