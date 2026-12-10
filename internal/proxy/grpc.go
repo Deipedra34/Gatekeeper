@@ -80,6 +80,14 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
 
+	// Server reflection describes every service the backend has, so it
+	// only gets through where the route allows it. Refused, it looks like
+	// a server without reflection.
+	if svc, _, _ := splitMethod(req.URL.Path); isReflection(svc) && !rt.grpc.allowReflection {
+		c.fail(codes.Unimplemented, "server reflection is not enabled on this route")
+		return
+	}
+
 	deadline, cause, err := c.deadline(time.Now())
 	if err != nil {
 		c.fail(codes.Internal, "malformed grpc-timeout")
