@@ -214,6 +214,32 @@ type Metrics struct {
 
 	introspectionBreaker *introspectionBreakerCollector
 
+	// GRPCRequests counts gRPC calls on gRPC routes by route, service,
+	// method, and the status code they ended with ("OK",
+	// "RESOURCE_EXHAUSTED", ...) — calls the gateway refused included.
+	// Service and method come from the client, so each route records at
+	// most a bounded number of distinct ones; the rest are "_other".
+	GRPCRequests *prometheus.CounterVec
+
+	// GRPCActiveStreams is the number of gRPC calls in flight, by route,
+	// service, and method.
+	GRPCActiveStreams *prometheus.GaugeVec
+
+	// GRPCMessagesReceived and GRPCMessagesSent count the messages
+	// relayed from clients to backends and back, by route, service, and
+	// method, as they cross: a long-lived stream shows up while it runs.
+	GRPCMessagesReceived *prometheus.CounterVec
+	GRPCMessagesSent     *prometheus.CounterVec
+
+	// GRPCBytes counts message bytes relayed (length prefixes included),
+	// by route, service, method, and direction: "received" from clients
+	// or "sent" to them.
+	GRPCBytes *prometheus.CounterVec
+
+	// GRPCDuration is how long gRPC calls lasted, from the gateway taking
+	// them to their final status, by route, service, and method.
+	GRPCDuration *prometheus.HistogramVec
+
 	backends *backendCollector
 }
 
@@ -669,6 +695,31 @@ func New() *Metrics {
 			desc: prometheus.NewDesc("gatekeeper_access_control_active_bans",
 				"Number of client addresses currently banned, across every instance sharing the store.", nil, nil),
 		},
+		GRPCRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_grpc_requests_total",
+			Help: "Total number of gRPC calls on gRPC routes, by route, service, method, and gRPC status code.",
+		}, []string{"route", "service", "method", "code"}),
+		GRPCActiveStreams: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gatekeeper_grpc_active_streams",
+			Help: "Number of gRPC calls currently in flight, by route, service, and method.",
+		}, []string{"route", "service", "method"}),
+		GRPCMessagesReceived: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_grpc_messages_received_total",
+			Help: "Total number of gRPC messages received from clients and relayed to backends, by route, service, and method.",
+		}, []string{"route", "service", "method"}),
+		GRPCMessagesSent: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_grpc_messages_sent_total",
+			Help: "Total number of gRPC messages relayed from backends and sent to clients, by route, service, and method.",
+		}, []string{"route", "service", "method"}),
+		GRPCBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_grpc_bytes_total",
+			Help: "Total gRPC message bytes relayed, by route, service, method, and direction (received from clients, sent to clients).",
+		}, []string{"route", "service", "method", "direction"}),
+		GRPCDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_grpc_request_duration_seconds",
+			Help:    "Duration of gRPC calls on gRPC routes, by route, service, and method.",
+			Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800, 3600},
+		}, []string{"route", "service", "method"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -723,6 +774,12 @@ func New() *Metrics {
 		m.IntrospectionDuration,
 		m.IntrospectionRateLimited,
 		m.introspectionBreaker,
+		m.GRPCRequests,
+		m.GRPCActiveStreams,
+		m.GRPCMessagesReceived,
+		m.GRPCMessagesSent,
+		m.GRPCBytes,
+		m.GRPCDuration,
 		m.backends,
 		prometheus.NewGoCollector(),
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),

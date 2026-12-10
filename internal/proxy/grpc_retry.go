@@ -39,6 +39,7 @@ func (c *grpcCall) serveRetrying() {
 	}
 	c.recvMsgs.Add(1)
 	c.recvBytes.Add(int64(len(raw)))
+	c.countMessage(false, int64(len(raw))-grpcwire.PrefixLen)
 
 	maxAttempts := c.t.retry.MaxRetries + 1
 	tried := map[*lb.Backend]bool{}

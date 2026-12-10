@@ -65,6 +65,9 @@ type grpcCall struct {
 	// service and method name the call ("echo.v1.Echo", "Say").
 	service, methodName string
 
+	// metrics are the call's metric series; nil without metrics.
+	metrics *grpcCallMetrics
+
 	// attempt numbers the call's backend attempts, and attemptSpan is the
 	// current one's client span.
 	attempt     int
@@ -104,10 +107,13 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
 
+	c.metricsStart(time.Now())
+	defer c.metricsEnd()
+
 	// Server reflection describes every service the backend has, so it
 	// only gets through where the route allows it. Refused, it looks like
 	// a server without reflection.
-	if svc, _, _ := splitMethod(req.URL.Path); isReflection(svc) && !rt.grpc.allowReflection {
+	if isReflection(c.service) && !rt.grpc.allowReflection {
 		c.fail(codes.Unimplemented, "server reflection is not enabled on this route")
 		return
 	}
@@ -352,12 +358,13 @@ func (c *grpcCall) relayRequest(pw *io.PipeWriter, src io.Reader) {
 	bucket := newMessageBucket(c.messageRate(), time.Now())
 	st, err := grpcwire.Relay(pw, src, grpcwire.RelayOptions{
 		MaxMessageBytes: c.maxMessageBytes(),
-		OnMessage: func(int64) error {
+		OnMessage: func(size int64) error {
 			if bucket != nil && !bucket.allow(time.Now()) {
 				return errMessageRate
 			}
 			c.touch()
 			c.recvMsgs.Add(1)
+			c.countMessage(false, size)
 			return nil
 		},
 	})
@@ -451,9 +458,10 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 
 	st, err := grpcwire.Relay(c.w, resp.Body, grpcwire.RelayOptions{
 		MaxMessageBytes: c.maxMessageBytes(),
-		OnMessage: func(int64) error {
+		OnMessage: func(size int64) error {
 			c.touch()
 			c.sentMsgs.Add(1)
+			c.countMessage(true, size)
 			return nil
 		},
 		Flush: rc.Flush,

@@ -16,6 +16,9 @@ type GRPCHub struct {
 	perRoute  map[string]int
 	perClient map[string]int
 	calls     map[*grpcCall]struct{}
+	// methods holds, per route, the service and method label pairs
+	// metrics have used so far (see metricLabels).
+	methods map[string]map[[2]string]bool
 	// closed is set once Shutdown has ended the calls still open: new
 	// ones are refused from then on.
 	closed bool
@@ -23,7 +26,8 @@ type GRPCHub struct {
 
 // NewGRPCHub creates an empty hub.
 func NewGRPCHub() *GRPCHub {
-	return &GRPCHub{perRoute: map[string]int{}, perClient: map[string]int{}, calls: map[*grpcCall]struct{}{}}
+	return &GRPCHub{perRoute: map[string]int{}, perClient: map[string]int{}, calls: map[*grpcCall]struct{}{},
+		methods: map[string]map[[2]string]bool{}}
 }
 
 // WithGRPCHub makes the router track its gRPC calls in hub instead of a
@@ -124,4 +128,34 @@ func (h *GRPCHub) endAll() {
 	for _, c := range calls {
 		c.cancel(errShuttingDown)
 	}
+}
+
+// MaxMethodLabels is how many distinct service and method pairs a route
+// reports in metrics. Clients choose the method a call names, so without
+// a bound they could create series at will; calls past it are reported
+// with service and method "_other".
+const MaxMethodLabels = 200
+
+// otherLabel replaces service and method names past MaxMethodLabels.
+const otherLabel = "_other"
+
+// metricLabels returns the service and method labels a call to service
+// and method on route is reported under.
+func (h *GRPCHub) metricLabels(route, service, method string) (string, string) {
+	key := [2]string{service, method}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := h.methods[route]
+	if seen == nil {
+		seen = map[[2]string]bool{}
+		h.methods[route] = seen
+	}
+	if seen[key] {
+		return service, method
+	}
+	if len(seen) >= MaxMethodLabels {
+		return otherLabel, otherLabel
+	}
+	seen[key] = true
+	return service, method
 }
