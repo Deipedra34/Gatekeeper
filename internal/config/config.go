@@ -67,6 +67,9 @@ type ServerConfig struct {
 	ReadTimeout  Duration `yaml:"read_timeout"`
 	WriteTimeout Duration `yaml:"write_timeout"`
 	IdleTimeout  Duration `yaml:"idle_timeout"`
+
+	// HTTP2 holds the listener's HTTP/2 limits.
+	HTTP2 HTTP2Config `yaml:"http2"`
 }
 
 // StorageConfig selects and configures the rate-limit counter backend.
@@ -481,6 +484,7 @@ func (c *Config) applyDefaults() {
 	if c.Server.IdleTimeout.Duration == 0 {
 		c.Server.IdleTimeout.Duration = 60 * time.Second
 	}
+	c.Server.HTTP2.applyDefaults(c.Server)
 
 	if c.Storage.Backend == "" {
 		c.Storage.Backend = "memory"
@@ -582,6 +586,10 @@ func (c *Config) applyDefaults() {
 }
 
 func (c *Config) validate() error {
+	if err := c.Server.HTTP2.validate(); err != nil {
+		return err
+	}
+
 	switch c.Storage.Backend {
 	case "memory", "redis":
 	default:
