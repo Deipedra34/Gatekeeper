@@ -589,6 +589,9 @@ func (c *Config) validate() error {
 	if err := c.Server.HTTP2.validate(); err != nil {
 		return err
 	}
+	if c.Server.HTTP2.AllowH2C && c.TLS.Enabled {
+		return fmt.Errorf("server.http2.allow_h2c is for a plain-HTTP listener; with tls.enabled, HTTP/2 is negotiated over TLS instead")
+	}
 
 	switch c.Storage.Backend {
 	case "memory", "redis":

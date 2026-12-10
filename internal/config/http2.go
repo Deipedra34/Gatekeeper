@@ -31,6 +31,12 @@ const (
 // the listener speaks HTTP/2 at all. Like the rest of server.*, they are
 // read at startup only.
 type HTTP2Config struct {
+	// AllowH2C serves cleartext HTTP/2 ("h2c", with prior knowledge, as
+	// gRPC clients send it) on a plain-HTTP listener, next to HTTP/1.1.
+	// Off by default: without TLS, HTTP/2 is refused. Meant for local
+	// development; it can't be combined with tls.enabled.
+	AllowH2C bool `yaml:"allow_h2c"`
+
 	// MaxConcurrentStreams caps the streams (requests, including gRPC
 	// calls) one client connection may have open at once. Defaults to
 	// 250.

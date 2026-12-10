@@ -34,3 +34,15 @@ func configureHTTP2(srv *http.Server, cfg config.HTTP2Config) error {
 	}
 	return nil
 }
+
+// enableH2C makes the plain-HTTP srv accept cleartext HTTP/2 with prior
+// knowledge (the client opens with the HTTP/2 preface, as gRPC clients
+// do) alongside HTTP/1.1, under cfg's limits. The HTTP/1.1 Upgrade: h2c
+// dance is not supported.
+func enableH2C(srv *http.Server, cfg config.HTTP2Config) error {
+	var p http.Protocols
+	p.SetHTTP1(true)
+	p.SetUnencryptedHTTP2(true)
+	srv.Protocols = &p
+	return configureHTTP2(srv, cfg)
+}

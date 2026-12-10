@@ -58,6 +58,12 @@ func New(cfg *config.Config, handler http.Handler, m *metrics.Metrics, logger *l
 		MaxHeaderBytes: h2.MaxHeaderListSize,
 	}
 	if !cfg.TLS.Enabled {
+		if h2.AllowH2C {
+			if err := enableH2C(s.main, h2); err != nil {
+				return nil, err
+			}
+			logger.Printf("server: WARNING: server.http2.allow_h2c is on: cleartext HTTP/2 is accepted on %s. Use it for local development only.", cfg.Server.ListenAddr)
+		}
 		return s, nil
 	}
 
@@ -185,7 +191,9 @@ func (s *Server) Serve(mainLn, redirLn net.Listener) error {
 	}
 
 	var err error
-	if s.main.TLSConfig != nil {
+	// Not TLSConfig != nil: configuring HTTP/2 for h2c leaves an empty
+	// TLSConfig behind on a plain listener.
+	if s.certs != nil {
 		err = s.main.ServeTLS(mainLn, "", "")
 	} else {
 		err = s.main.Serve(mainLn)
