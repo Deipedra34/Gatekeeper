@@ -29,6 +29,9 @@ type grpcCall struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
+	// deadlineAt is when the call must be done by.
+	deadlineAt time.Time
+
 	// headersSent is set once the response headers went to the client:
 	// from then on a status can only be sent as trailers.
 	headersSent bool
@@ -62,8 +65,49 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Time{})
 
+	deadline, cause, err := c.deadline(time.Now())
+	if err != nil {
+		c.fail(codes.Internal, "malformed grpc-timeout")
+		return
+	}
+	var stop context.CancelFunc
+	c.ctx, stop = context.WithDeadlineCause(c.ctx, deadline, cause)
+	defer stop()
+	c.deadlineAt = deadline
+
 	c.serve()
 }
+
+// Why a call's deadline passed: whichever of these came first.
+var (
+	errClientDeadline    = errors.New("deadline exceeded")
+	errRouteTimeout      = errors.New("deadline exceeded: the gateway's timeout for this call passed")
+	errMaxStreamDuration = errors.New("deadline exceeded: the call reached the gateway's max_stream_duration")
+)
+
+// deadline works out the call's deadline: the earliest of the client's
+// (its grpc-timeout), the route's timeout, and max_stream_duration. The
+// backend is told about it through grpc-timeout, so it can stop working
+// on the call in time too.
+func (c *grpcCall) deadline(now time.Time) (deadline time.Time, cause, err error) {
+	deadline, cause = now.Add(c.rt.grpc.maxStreamDuration), errMaxStreamDuration
+	if t := c.callTimeout(); t > 0 && now.Add(t).Before(deadline) {
+		deadline, cause = now.Add(t), errRouteTimeout
+	}
+	if v := c.req.Header.Get(grpcwire.HeaderTimeout); v != "" {
+		t, err := grpcwire.ParseTimeout(v)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		if now.Add(t).Before(deadline) {
+			deadline, cause = now.Add(t), errClientDeadline
+		}
+	}
+	return deadline, cause, nil
+}
+
+// callTimeout is the gateway's timeout for this call; 0 for none.
+func (c *grpcCall) callTimeout() time.Duration { return c.rt.grpc.timeout }
 
 func (c *grpcCall) serve() {
 	b, err := c.rt.pool.Pick(c.req, nil, nil)
@@ -132,6 +176,8 @@ func (c *grpcCall) outgoing(ctx context.Context, b *lb.Backend, body io.Reader) 
 	}).WithContext(ctx)
 	// Required by gRPC: says the client understands trailers.
 	out.Header.Set("Te", "trailers")
+	// What is left of the call's deadline, however it was set.
+	out.Header.Set(grpcwire.HeaderTimeout, grpcwire.FormatTimeout(time.Until(c.deadlineAt)))
 	return out
 }
 
@@ -261,6 +307,8 @@ func (c *grpcCall) end(cause error) {
 	switch {
 	case errors.As(cause, &tooLarge):
 		c.fail(codes.ResourceExhausted, "request message larger than the gateway allows")
+	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration):
+		c.fail(codes.DeadlineExceeded, cause.Error())
 	case errors.Is(cause, context.Canceled):
 		c.fail(codes.Canceled, "call cancelled by the client")
 	default:
