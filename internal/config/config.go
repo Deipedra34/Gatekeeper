@@ -312,6 +312,10 @@ type Route struct {
 	// Validation checks requests against an OpenAPI spec before they're
 	// forwarded. Nil (the default) checks nothing and costs nothing.
 	Validation *RouteValidation `yaml:"validation,omitempty"`
+
+	// GRPC makes the route a gRPC route (see RouteGRPC). Nil, or
+	// enabled: false, proxies the route as before.
+	GRPC *RouteGRPC `yaml:"grpc,omitempty"`
 }
 
 // DefaultWSIdleTimeout is the WebSocket idle timeout applied to a route
@@ -336,10 +340,15 @@ func (r Route) EffectiveWSIdleTimeout() time.Duration {
 }
 
 // Label identifies the route in metrics, logs, and the admin API: its
-// path prefix, or its host if it has no path prefix.
+// path prefix, or its host if it has no path prefix, or — for a gRPC
+// route matched by service and method alone — "grpc:" and its match
+// rules.
 func (r Route) Label() string {
 	if r.PathPrefix != "" {
 		return r.PathPrefix
+	}
+	if r.Host == "" && r.GRPCEnabled() && len(r.GRPC.Match) > 0 {
+		return r.grpcLabel()
 	}
 	return r.Host
 }
@@ -525,6 +534,7 @@ func (c *Config) applyDefaults() {
 	c.applyTrafficSplitDefaults()
 	c.FaultInjection.applyDefaults()
 	c.applyValidationDefaults()
+	c.applyGRPCDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
@@ -630,8 +640,11 @@ func (c *Config) validate() error {
 		return fmt.Errorf("at least one route must be configured")
 	}
 	for i, r := range c.Routes {
-		if r.PathPrefix == "" && r.Host == "" {
-			return fmt.Errorf("routes[%d]: either path_prefix or host must be set", i)
+		if r.PathPrefix == "" && r.Host == "" && (!r.GRPCEnabled() || len(r.GRPC.Match) == 0) {
+			return fmt.Errorf("routes[%d]: either path_prefix or host must be set (or, on a gRPC route, grpc.match)", i)
+		}
+		if err := r.validateGRPC(); err != nil {
+			return fmt.Errorf("routes[%d]: %w", i, err)
 		}
 		if err := r.validateBackends(); err != nil {
 			return fmt.Errorf("routes[%d]: %w", i, err)
