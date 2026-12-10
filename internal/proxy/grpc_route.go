@@ -180,5 +180,28 @@ func (r *Router) GRPCCallFor(req *http.Request) bool {
 	return rt == nil || rt.grpc != nil
 }
 
+// GRPCRateLimitFor returns the per-method rate limit that replaces the
+// client's tier limit for req, if req is a gRPC call whose grpc.methods
+// entry sets one: key names that entry ("<route> <method or service>"),
+// so each entry gets buckets of its own.
+func (r *Router) GRPCRateLimitFor(req *http.Request) (key string, limit config.TierLimit, ok bool) {
+	if !isGRPCCall(req) {
+		return "", config.TierLimit{}, false
+	}
+	rt := r.match(req)
+	if rt == nil || rt.grpc == nil {
+		return "", config.TierLimit{}, false
+	}
+	m := rt.grpc.override(req.URL.Path)
+	if m == nil || m.rateLimit == nil {
+		return "", config.TierLimit{}, false
+	}
+	return GRPCRateLimitKey(rt.label, m.selector), *m.rateLimit, true
+}
+
+// GRPCRateLimitKey names the per-method rate limit of the grpc.methods
+// entry selector on route.
+func GRPCRateLimitKey(route, selector string) string { return route + " " + selector }
+
 // isGRPCCall reports whether req is a gRPC call, for routing.
 func isGRPCCall(req *http.Request) bool { return grpcwire.IsGRPC(req) }

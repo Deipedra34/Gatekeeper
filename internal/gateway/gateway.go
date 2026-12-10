@@ -381,6 +381,11 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		router.Discard()
 		return nil, err
 	}
+	methodLimiters, err := buildGRPCMethodLimiters(cfg, g.store)
+	if err != nil {
+		router.Discard()
+		return nil, err
+	}
 
 	intro, freshIntro, err := g.buildIntrospector(cfg)
 	if err != nil {
@@ -440,7 +445,8 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		middleware.WebSocketHandshake(router.RouteLabelFor),
 		middleware.CORS(cfg.CORS),
 		auth,
-		middleware.RateLimit(cfg.RateLimit, limiters, g.metrics, middleware.WithStoreType(cfg.Storage.Backend)),
+		middleware.RateLimit(cfg.RateLimit, limiters, g.metrics, middleware.WithStoreType(cfg.Storage.Backend),
+			middleware.WithLimitOverride(grpcLimitOverride(router, methodLimiters))),
 	)...)
 	// Outermost, so the server span covers the whole request and every
 	// stage below can start its span from it. A no-op when disabled.
@@ -479,6 +485,46 @@ func buildLimiters(cfg *config.Config, st store.Store) (map[string]ratelimiter.L
 		limiters[name] = limiter
 	}
 	return limiters, nil
+}
+
+// buildGRPCMethodLimiters creates a limiter for every grpc.methods entry
+// that sets a rate_limit, keyed as proxy.GRPCRateLimitKey names it. They
+// share st, like the tier limiters, so their buckets survive a reload.
+func buildGRPCMethodLimiters(cfg *config.Config, st store.Store) (map[string]ratelimiter.Limiter, error) {
+	out := map[string]ratelimiter.Limiter{}
+	for _, rt := range cfg.Routes {
+		if !rt.GRPCEnabled() {
+			continue
+		}
+		for _, m := range rt.GRPC.Methods {
+			if m.RateLimit == nil {
+				continue
+			}
+			rule := ratelimiter.Rule{Rate: m.RateLimit.RequestsPerSecond, Burst: m.RateLimit.Burst}
+			l, err := ratelimiter.New(cfg.RateLimit.Algorithm, st, rule)
+			if err != nil {
+				return nil, fmt.Errorf("gateway: route %s: grpc.methods %s: %w", rt.Label(), m.Selector(), err)
+			}
+			out[proxy.GRPCRateLimitKey(rt.Label(), m.Selector())] = l
+		}
+	}
+	return out, nil
+}
+
+// grpcLimitOverride resolves a gRPC call's per-method rate limit, if its
+// grpc.methods entry sets one.
+func grpcLimitOverride(router *proxy.Router, limiters map[string]ratelimiter.Limiter) func(*http.Request) (ratelimiter.Limiter, string, bool) {
+	return func(r *http.Request) (ratelimiter.Limiter, string, bool) {
+		if len(limiters) == 0 {
+			return nil, "", false
+		}
+		key, _, ok := router.GRPCRateLimitFor(r)
+		if !ok {
+			return nil, "", false
+		}
+		l, ok := limiters[key]
+		return l, key, ok
+	}
 }
 
 // routesUse reports whether any route has auth_mode mode.

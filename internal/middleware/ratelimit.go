@@ -82,6 +82,14 @@ func RateLimit(cfg config.RateLimitConfig, limiters map[string]ratelimiter.Limit
 			if !ok {
 				limiter = limiters["default"]
 			}
+			// The bucket the request draws from: the client's, unless a
+			// per-method gRPC limit replaces its tier's for this call.
+			bucket := client
+			if o.override != nil {
+				if ol, scope, ok := o.override(r); ok {
+					limiter, bucket = ol, "grpc-method:"+scope+":"+client
+				}
+			}
 			if hs, ok := websocket.HandshakeFrom(r.Context()); ok {
 				hs.SetClient(client)
 			}
@@ -95,7 +103,7 @@ func RateLimit(cfg config.RateLimitConfig, limiters map[string]ratelimiter.Limit
 				tracing.AttrClientTier.String(tier),
 				tracing.AttrClientIDHash.String(tracing.HashClientID(client)),
 			))
-			result, err := limiter.Allow(ctx, client)
+			result, err := limiter.Allow(ctx, bucket)
 			if err != nil {
 				// Fail open, as before; the span says so.
 				span.SetAttributes(tracing.AttrRateLimitAllowed.Bool(true), tracing.AttrRateLimitError.Bool(true))
@@ -153,7 +161,17 @@ func APIKeyFingerprint(key string) string {
 type RateLimitOption func(*rateLimitOptions)
 
 type rateLimitOptions struct {
-	store string
+	store    string
+	override func(*http.Request) (ratelimiter.Limiter, string, bool)
+}
+
+// WithLimitOverride lets a request be checked against another limiter
+// than its tier's: when override returns ok, the request costs one token
+// from that limiter, in a bucket keyed by scope and the client, instead
+// of from the client's tier bucket. The gateway uses it for per-method
+// gRPC rate limits.
+func WithLimitOverride(override func(*http.Request) (limiter ratelimiter.Limiter, scope string, ok bool)) RateLimitOption {
+	return func(o *rateLimitOptions) { o.override = override }
 }
 
 // WithStoreType names the storage backend ("memory" or "redis") in
