@@ -64,6 +64,10 @@ type Gateway struct {
 	// rollbacks survive a reload that leaves a route's split alone.
 	splits *split.Registry
 
+	// grpcHub tracks gRPC calls in flight. Like wsHub it outlives
+	// reloads, so concurrency limits span them.
+	grpcHub *proxy.GRPCHub
+
 	// faults holds the fault injection rules. It outlives reloads, so a
 	// rule's max_duration counts from when it came into force, not from
 	// the last reload, and rules added through the admin API survive one.
@@ -140,6 +144,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		logger:     logger,
 		configPath: configPath,
 		wsHub:      websocket.NewHub(m),
+		grpcHub:    proxy.NewGRPCHub(),
 		backends:   lb.NewRegistry(),
 		retiring:   map[*tracing.Provider]*time.Timer{},
 		accessLog:  accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
@@ -363,7 +368,7 @@ func (g *Gateway) retire(p *tracing.Provider) {
 // Activate. On error, nothing live has been touched.
 func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Router) (*built, error) {
 	opts := []proxy.Option{
-		proxy.WithWebSocketHub(g.wsHub), proxy.WithBackendRegistry(g.backends), proxy.WithTransformConfig(cfg.Transform),
+		proxy.WithWebSocketHub(g.wsHub), proxy.WithGRPCHub(g.grpcHub), proxy.WithBackendRegistry(g.backends), proxy.WithTransformConfig(cfg.Transform),
 		proxy.WithSplitRegistry(g.splits), proxy.WithAPIKeyHeader(cfg.Auth.Header),
 		proxy.WithFaultRegistry(g.faults), proxy.WithMetricsPath(cfg.Metrics.Path),
 		proxy.WithValidationLog(g.validationLog), proxy.WithValidationStats(g.validationStats),

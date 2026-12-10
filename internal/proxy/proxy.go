@@ -121,6 +121,9 @@ type Router struct {
 	// per route (see WithValidationStats).
 	validationLog   *accesscontrol.LogThrottle
 	validationStats *validation.StatsRegistry
+
+	// grpcHub tracks gRPC calls in flight (see WithGRPCHub).
+	grpcHub *GRPCHub
 }
 
 // Option customises a Router built by NewRouter.
@@ -177,6 +180,9 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 	}
 	if r.hub == nil {
 		r.hub = websocket.NewHub(m)
+	}
+	if r.grpcHub == nil {
+		r.grpcHub = NewGRPCHub()
 	}
 	if r.splits == nil {
 		r.splits = split.NewRegistry()

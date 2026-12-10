@@ -17,6 +17,7 @@ import (
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
+	"gatekeeper/internal/middleware"
 )
 
 // grpcCall is one gRPC call being relayed through a gRPC route.
@@ -88,6 +89,13 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 		return
 	}
 
+	release, err := r.grpcHub.admit(c, rt.label, grpcClientKey(req), rt.grpc.maxStreams, rt.grpc.maxStreamsPerClient)
+	if err != nil {
+		c.fail(codes.ResourceExhausted, err.Error())
+		return
+	}
+	defer release()
+
 	deadline, cause, err := c.deadline(time.Now())
 	if err != nil {
 		c.fail(codes.Internal, "malformed grpc-timeout")
@@ -99,6 +107,19 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	c.deadlineAt = deadline
 
 	c.serve()
+}
+
+// grpcClientKey identifies a call's client for the per-client stream
+// limit the way the rate limiter identified it, falling back to its
+// address.
+func grpcClientKey(req *http.Request) string {
+	if info, ok := middleware.ClientInfoFrom(req.Context()); ok && info.Label != "" {
+		return info.Label
+	}
+	if addr, ok := middleware.ClientAddrFrom(req.Context()); ok {
+		return addr.String()
+	}
+	return lb.ClientIP(req)
 }
 
 // Why a call's deadline passed: whichever of these came first.
