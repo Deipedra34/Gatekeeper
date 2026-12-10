@@ -167,6 +167,15 @@ type backendInfo struct {
 	Draining       bool   `json:"draining"`
 	InFlight       int64  `json:"in_flight"`
 	CircuitBreaker string `json:"circuit_breaker"`
+	// GRPC is set once the backend has served a gRPC call.
+	GRPC *grpcBackendInfo `json:"grpc,omitempty"`
+}
+
+// grpcBackendInfo is what a backend's gRPC calls ended with.
+type grpcBackendInfo struct {
+	// Calls counts its calls by status code name ("OK", "UNAVAILABLE").
+	Calls      map[string]int64 `json:"calls"`
+	LastStatus string           `json:"last_status"`
 }
 
 func describeBackend(b *lb.Backend) backendInfo {
@@ -174,11 +183,15 @@ func describeBackend(b *lb.Backend) backendInfo {
 	if cb := b.Breaker(); cb != nil {
 		breaker = cb.State().String()
 	}
-	return backendInfo{
+	info := backendInfo{
 		ID: b.ID(), Route: b.Route(), Target: b.Label(), Weight: b.Settings().Weight,
 		Healthy: b.Healthy(), InRotation: b.Available(), Disabled: b.Disabled(), Draining: b.Draining(),
 		InFlight: b.InFlight(), CircuitBreaker: breaker,
 	}
+	if calls, last, ok := b.GRPCStatus(); ok {
+		info.GRPC = &grpcBackendInfo{Calls: calls, LastStatus: last}
+	}
+	return info
 }
 
 func (s *Server) listBackends(w http.ResponseWriter, _ *http.Request) {

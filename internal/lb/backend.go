@@ -67,8 +67,10 @@ type Backend struct {
 	// disabled is set by an operator (the admin API) to keep the backend
 	// out of rotation regardless of its health.
 	disabled atomic.Bool
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// grpc counts the statuses of the gRPC calls it served.
+	grpc   grpcStats
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // NewBackend creates a healthy backend for target on route.

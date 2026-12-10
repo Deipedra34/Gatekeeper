@@ -805,6 +805,16 @@ components:
         draining: { type: boolean, description: "Removed by a reload, finishing in-flight work" }
         in_flight: { type: integer }
         circuit_breaker: { type: string, enum: [closed, open, half_open, disabled] }
+        grpc:
+          type: object
+          description: "Present once the backend has served a gRPC call: what its gRPC calls ended with"
+          properties:
+            calls:
+              type: object
+              description: Calls by gRPC status code name
+              additionalProperties: { type: integer }
+              example: { OK: 1520, UNAVAILABLE: 3 }
+            last_status: { type: string, example: OK, description: "Status code name of the last call" }
 
     Quota:
       type: object

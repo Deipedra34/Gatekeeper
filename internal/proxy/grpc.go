@@ -101,6 +101,9 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	defer func() {
 		c.traceStatus(span)
 		middleware.NoteGRPCStatus(req.Context(), c.status)
+		if c.backend != nil {
+			c.backend.RecordGRPCStatus(c.status)
+		}
 	}()
 
 	// A call lives as long as its stream does: the server's read and
