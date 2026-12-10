@@ -217,3 +217,35 @@ func SetTrailerStatus(h http.Header, code codes.Code, msg string) {
 		h.Set(http.TrailerPrefix+HeaderMessage, EncodeMessage(msg))
 	}
 }
+
+// HTTPStatus is the HTTP status that best matches code, for what judges
+// a call by HTTP status: OK is 200, UNAVAILABLE is 503, DEADLINE_EXCEEDED
+// is 504, and so on (the mapping gRPC's HTTP gateways use).
+func HTTPStatus(code codes.Code) int {
+	switch code {
+	case codes.OK:
+		return http.StatusOK
+	case codes.Canceled:
+		return 499 // client closed request
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
+		return http.StatusBadRequest
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout
+	case codes.NotFound:
+		return http.StatusNotFound
+	case codes.AlreadyExists, codes.Aborted:
+		return http.StatusConflict
+	case codes.PermissionDenied:
+		return http.StatusForbidden
+	case codes.Unauthenticated:
+		return http.StatusUnauthorized
+	case codes.ResourceExhausted:
+		return http.StatusTooManyRequests
+	case codes.Unimplemented:
+		return http.StatusNotImplemented
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable
+	default: // UNKNOWN, INTERNAL, DATA_LOSS
+		return http.StatusInternalServerError
+	}
+}

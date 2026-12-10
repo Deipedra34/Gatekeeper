@@ -109,6 +109,12 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 		if c.backend != nil {
 			c.backend.RecordGRPCStatus(c.status)
 		}
+		// A split route's guardrails judge a variant by status: every
+		// gRPC call is HTTP 200, so they get the call's gRPC status, as
+		// HTTP, instead.
+		if vr, ok := c.w.(*variantRecorder); ok && !vr.reset {
+			vr.status = grpcwire.HTTPStatus(c.status)
+		}
 	}()
 
 	// A call lives as long as its stream does: the server's read and
