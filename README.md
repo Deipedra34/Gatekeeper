@@ -26,6 +26,7 @@ I built it as a reference implementation more than a one-off tool. All three rat
 - **Response caching for GET requests.** Backend responses are cached per route in the same storage backend the rate limiter uses (memory or Redis), with a configurable TTL, an opt-out per route, and a header to bypass the cache for debugging.
 - **A circuit breaker around every backend call.** Closed / Open / Half-Open, configurable per route, so a struggling backend gets a break from traffic instead of every request queuing up behind retries and timeouts.
 - **WebSocket proxying.** `Upgrade: websocket` requests are routed like any other request and pass through CORS, auth, and the rate limiter (one token per connection attempt). After that, frames are relayed transparently in both directions. Per-route idle timeouts, connection caps per route and per client, `Origin` allow-lists, metrics, and graceful close on shutdown are all included.
+- **gRPC proxying.** Per-route, opt-in, and transparent: unary and all three kinds of streaming calls are relayed message by message without `.proto` files. Routing by service and method, metadata, trailers, deadline propagation, and cancellation both ways. Gateway errors become gRPC statuses (`RESOURCE_EXHAUSTED`, `UNAUTHENTICATED`, `PERMISSION_DENIED`, `UNAVAILABLE`). Per-method rate limits and timeouts, message size and stream limits, `grpc.health.v1` health checks, opt-in reflection, ALPN `h2` and opt-in h2c, graceful GOAWAY on shutdown, metrics per method, and Grafana panels. Auth, access control, load balancing, circuit breakers, traffic splitting, fault injection, and tracing all apply.
 - **TLS and mTLS.** An optional HTTPS listener with TLS 1.2+ by default, hot-reloaded certificates (on `SIGHUP` or file change), client certificate verification, an `mtls` route auth mode with certificate-based client identity and tiers, HSTS, an HTTP→HTTPS redirect, and TLS / mTLS to backends.
 - **Distributed tracing.** Optional OpenTelemetry traces with a span per pipeline stage and per backend attempt (retries are visible), W3C `traceparent` / `baggage` propagation in and out, OTLP gRPC/HTTP export, parent-based sampling, trace IDs in log lines and an optional response header. Secrets never reach spans, and a dead collector never slows a request.
 - **Request and response transformation.** Per route, a request can have its prefix stripped, its path rewritten with a regex, and headers and query parameters added, set, or removed. Responses can have headers changed, plus optional security headers. Values use a small whitelist of variables (`${client_id}`, `${request_id}`, ...) that can't leak credentials. There are request IDs, forwarding headers set from the real connection, and cache keys that follow the forwarded request.
@@ -516,6 +517,222 @@ closed cleanly (1000)
 You can do the same without Docker: run the mock backend with `cd mockbackend && go run .` (it listens on `:9000`), then run the gateway with the default `configs/config.yaml`, which also routes `/ws` to `localhost:9000`.
 
 > **Browser clients:** the browser `WebSocket` API can't set custom headers, so it can't send `X-API-Key` or `Authorization`. Browser apps on an authenticated route need to get their credential onto the handshake some other way, for example with a same-origin cookie checked by a JWT-issuing proxy in front of Gatekeeper. Alternatively, use a non-browser client.
+
+## gRPC proxying
+
+A route can proxy gRPC. Unary, server-streaming, client-streaming, and bidirectional calls are relayed transparently: the gateway reads each message's 5-byte length prefix and copies the message through untouched, so it never needs your `.proto` files and works with any codec or compression the client and backend agree on. A route opts in with a `grpc` section. **Routes without one, or with `enabled: false`, behave exactly as before**, and plain HTTP requests never reach a gRPC route.
+
+**What does not apply to gRPC calls:** response caching, request and response transformations, and OpenAPI request validation. A gRPC call is never served from or stored in the cache, even on a route with `cache.enabled`. A config that puts `transform` or `validation` on a gRPC route fails to load, so this can't be set by mistake.
+
+### HTTP/2 and TLS
+
+gRPC runs over HTTP/2. With `tls.enabled`, the listener offers `h2` and `http/1.1` through ALPN, so gRPC clients get HTTP/2 and every other client keeps HTTP/1.1. Without TLS, cleartext HTTP/2 ("h2c", which is what `grpcurl -plaintext` sends) is refused unless you turn on `server.http2.allow_h2c`. Use it for local development only; it can't be combined with `tls.enabled`. HTTP/1.1 keeps working next to it.
+
+```yaml
+server:
+  listen_addr: ":8080"
+  http2:
+    allow_h2c: false              # cleartext HTTP/2; local development only
+    max_concurrent_streams: 250   # streams per client connection
+    max_header_list_size: 1048576 # bytes; also caps HTTP/1.1 headers
+    max_read_frame_size: 1048576  # 16 KiB .. 16 MiB - 1
+    idle_timeout: 60s             # default: server.idle_timeout
+    drain_timeout: 5s             # see "Shutdown" below
+```
+
+Every field is optional; the values above are the defaults. Like the rest of `server`, they are read at startup only.
+
+### Routing by service and method
+
+A gRPC route is matched by `grpc.match` rules, by its `path_prefix` / `host`, or both. A call's path is `/<package>.<Service>/<Method>`, so a plain `path_prefix: "/echo.v1.Echo/"` works too. Match rules come in three kinds. When several routes match, an exact `method` beats a `service`, which beats a `prefix`, and a longer prefix beats a shorter one:
+
+```yaml
+routes:
+  - target: "https://billing.internal:8443"
+    grpc:
+      enabled: true
+      match:
+        - service: billing.v1.Billing             # every method of one service
+        - method: /payments.v1.Payments/Refund     # one method
+        - prefix: /invoices.v1.                    # a whole package
+  - target: "https://payments.internal:8443"
+    grpc:
+      enabled: true
+      match:
+        - service: payments.v1.Payments           # Refund still goes to billing
+```
+
+A gRPC call that matches no route's rules is matched against `path_prefix` / `host` routes as before. One that matches nothing at all gets `UNIMPLEMENTED`.
+
+### Backends: TLS by default, h2c only when asked for
+
+gRPC backends are reached over HTTP/2. An `https://` target uses the route's existing `backend_tls` settings (CA file, client certificate, server name), or the system trust store without them. A plain `http://` target means cleartext HTTP/2 with prior knowledge, and is refused at load unless the route says so with `grpc.backend_h2c: true`:
+
+```yaml
+  - target: "https://grpc.internal:8443"
+    backend_tls:
+      enabled: true
+      ca_file: /etc/gatekeeper/backend-ca.pem
+    grpc:
+      enabled: true
+      match: [{service: echo.v1.Echo}]
+
+  - target: "http://grpc-echo:50051"   # cleartext HTTP/2 on a private network
+    grpc:
+      enabled: true
+      backend_h2c: true
+      match: [{service: echo.v1.Echo}]
+```
+
+### Per-method limits and timeouts
+
+`grpc.methods` overrides the route's settings for one method or a whole service; an entry for a method beats one for its service. A per-method `rate_limit` replaces the client's tier limit for those calls with a bucket of its own, kept per client:
+
+```yaml
+    grpc:
+      enabled: true
+      match: [{service: echo.v1.Echo}]
+      timeout: 10s                    # deadline on every call (default: none)
+      methods:
+        - method: /echo.v1.Echo/Say
+          timeout: 2s
+          rate_limit: {requests_per_second: 100, burst: 200}
+          retry_on_unavailable: true  # unary and safe to repeat only
+        - service: echo.v1.Echo
+          max_message_bytes: 1048576
+```
+
+### Streaming limits
+
+```yaml
+    grpc:
+      enabled: true
+      match: [{service: echo.v1.Echo}]
+      max_message_bytes: 4194304          # per message, each way (default 4 MiB)
+      max_stream_duration: 1h             # any call, however busy (default 1h)
+      stream_idle_timeout: 5m             # no message either way (default 5m)
+      max_concurrent_streams: 1000        # calls open on the route (default: no cap)
+      max_concurrent_streams_per_client: 20
+      stream_message_rate:                # messages a client sends per call
+        messages_per_second: 50           # (default: no limit)
+        burst: 100
+```
+
+A message over `max_message_bytes` is never forwarded: the call ends with `RESOURCE_EXHAUSTED`. So do calls over either stream cap (every call is a stream, unary ones included) and calls that send faster than `stream_message_rate`. `max_stream_duration` and `stream_idle_timeout` end a call with `DEADLINE_EXCEEDED`. `proxy.timeout` and the server's read and write timeouts never cut a gRPC stream off; these limits apply instead.
+
+### Deadlines, cancellation, metadata, and trailers
+
+- **Metadata** is forwarded both ways as it was sent, `-bin` binary values and `authorization` included. Connection headers are not.
+- **Trailers**, `grpc-status`, `grpc-message`, and `grpc-status-details-bin` reach the client unchanged, whether the backend answers with messages or trailers-only.
+- **Deadlines.** The client's `grpc-timeout`, the route's `grpc.timeout` (or a method's), and `max_stream_duration` all apply, and the earliest wins. The backend is sent what is left of it as its own `grpc-timeout`, so it can stop work in time.
+- **Cancellation** goes both ways. A client that cancels has its stream to the backend reset at once. A backend that ends or drops a call ends it for the client too.
+
+### How it fits with the rest of the gateway
+
+| Feature | Behaviour for gRPC calls |
+|---|---|
+| Auth | Per the route's `auth_mode`. The API key comes from metadata (`x-api-key`, or whatever `auth.header` names). JWTs and introspected tokens come from `authorization: Bearer ...` metadata. mTLS uses the TLS client certificate. |
+| Access control | Checked first. A blocked address gets `PERMISSION_DENIED`. |
+| Rate limiting | One token per call, taken when it starts, however many messages a stream carries. `stream_message_rate` limits messages within a call. |
+| Load balancing | One pick per call. A stream stays on the backend it started on. |
+| Circuit breakers | Per backend. They count calls that failed: `UNAVAILABLE`, `INTERNAL`, `DATA_LOSS`, unreachable backends, and resets. A long stream that ends normally is a success, and client cancellations and application errors (`NOT_FOUND`, `INVALID_ARGUMENT`, ...) don't count. |
+| Retries | Never for streams, and never by `proxy.retry` alone. A unary call is retried only on a method with `retry_on_unavailable: true`, and only when an attempt failed with `UNAVAILABLE` before the backend sent any response. The request message is buffered to replay it, on another backend, within `proxy.retry`'s attempts and backoff. |
+| Traffic splitting | Variants are picked per call, and match rules can pin by metadata (`header` rules). Guardrails judge a variant by the calls' gRPC status, since every gRPC call is HTTP 200. |
+| Fault injection | Delays and aborts apply per call. An abort's HTTP status becomes a gRPC code (`503` is `UNAVAILABLE`). A reset resets the stream. |
+| Tracing | W3C `traceparent` / `baggage` metadata in and out. Server and backend spans carry `rpc.system=grpc`, `rpc.service`, `rpc.method`, and `rpc.grpc.status_code`. |
+| Reload (`SIGHUP`) | New calls get the new config. Streams already open keep going, and those on a backend the reload removed get the route's `drain_timeout` before they end with `UNAVAILABLE`. |
+| Shutdown | Every HTTP/2 connection gets a GOAWAY. Streams still open after `server.http2.drain_timeout` end with `UNAVAILABLE`, sent as trailers so each stream closes cleanly. |
+| Caching, transforms, validation | Never apply (see above). |
+
+The admin listener, `/metrics`, and the health endpoints are never handled as gRPC, whatever a request to them looks like.
+
+### Gateway errors as gRPC statuses
+
+When the gateway itself refuses or fails a gRPC call, the client gets a proper gRPC status in a trailers-only response, never an HTTP error body. Headers set along the way (`Retry-After`, `X-RateLimit-*`, `WWW-Authenticate`, the request ID) go out with it as metadata:
+
+| Situation | gRPC status |
+|---|---|
+| Rate limited (tier, per-method, or stream message rate) | `RESOURCE_EXHAUSTED` |
+| Message over `max_message_bytes`, or a stream cap reached | `RESOURCE_EXHAUSTED` |
+| Missing or invalid credentials | `UNAUTHENTICATED` |
+| Authenticated but not allowed (missing scope) | `PERMISSION_DENIED` |
+| Blocked IP address | `PERMISSION_DENIED` |
+| No healthy backend | `UNAVAILABLE` |
+| Circuit breaker open | `UNAVAILABLE` |
+| Backend unreachable, or refused the stream | `UNAVAILABLE` |
+| Deadline passed, stream idle, or `max_stream_duration` reached | `DEADLINE_EXCEEDED` |
+| Gateway shutting down, or backend drained by a reload | `UNAVAILABLE` |
+| No route for the method, or reflection not allowed | `UNIMPLEMENTED` |
+| Malformed `grpc-timeout` | `INTERNAL` |
+
+A backend's own statuses pass through untouched. A backend that resets a stream gets the code gRPC clients use for that HTTP/2 error (`CANCEL` is `CANCELLED`, `REFUSED_STREAM` is `UNAVAILABLE`, others `INTERNAL`). A backend that answers with plain HTTP instead of gRPC (a proxy in front of it, for example) is mapped the way gRPC clients map HTTP statuses. The reasons are in [ADR 0014](docs/adr/0014-grpc-transparent-proxy.md).
+
+### Health checks with grpc.health.v1
+
+Active health checks can use the standard [gRPC health checking protocol](https://github.com/grpc/grpc/blob/master/doc/health-checking.md) instead of an HTTP GET. A backend is healthy while `grpc.health.v1.Health/Check` answers `SERVING`:
+
+```yaml
+    health_check:
+      enabled: true
+      type: grpc               # http (default) or grpc
+      grpc_service: ""         # "" asks about the whole server
+      interval: 10s
+      timeout: 2s
+```
+
+### Server reflection
+
+Server reflection describes every service a backend has, so it is blocked by default: a reflection call gets `UNIMPLEMENTED`, as from a server without reflection. Set `grpc.allow_reflection: true` to let it through. A route that allows it also receives reflection calls its match rules don't name.
+
+### gRPC logs, metrics, and tracing
+
+Request log lines for gRPC calls end with `grpc_status=<CODE>` (`grpc_status=OK`, `grpc_status=RESOURCE_EXHAUSTED`, ...), for the backend's answers and the gateway's refusals alike. Message payloads and metadata values (`authorization`, API keys, ...) are never logged.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gatekeeper_grpc_requests_total` | `route`, `service`, `method`, `code` | Calls finished, by status code, refusals included |
+| `gatekeeper_grpc_request_duration_seconds` | `route`, `service`, `method` | Call duration, from start to final status |
+| `gatekeeper_grpc_active_streams` | `route`, `service`, `method` | Calls in flight |
+| `gatekeeper_grpc_messages_received_total` | `route`, `service`, `method` | Messages from clients, counted as they cross |
+| `gatekeeper_grpc_messages_sent_total` | `route`, `service`, `method` | Messages to clients |
+| `gatekeeper_grpc_bytes_total` | `route`, `service`, `method`, `direction` | Message bytes, `received` or `sent` |
+
+Service and method names come from the client, so each route reports at most 200 distinct pairs; calls past that are reported as `_other`. The Grafana dashboard has a gRPC row with these. The admin API's backend list (`GET /admin/v1/backends`) shows, for each backend that served gRPC, its calls by status code and the last status.
+
+### Trying it out with grpcurl
+
+The [Docker Compose stack](#run-the-full-stack-with-docker-compose) runs an example gRPC backend, [`examples/grpc-echo`](examples/grpc-echo), behind an `echo.v1.Echo` route, with `allow_h2c` on so [grpcurl](https://github.com/fullstorydev/grpcurl) can use `-plaintext`. It has one method per call type plus the standard health service, and allows reflection, so grpcurl needs no `.proto` (or use `-proto examples/grpc-echo/echo/echo.proto`). To run it on its own: `go run ./examples/grpc-echo -addr :50051`.
+
+```bash
+# What's there (reflection)
+grpcurl -plaintext -H "x-api-key: demo-free-key" localhost:8080 list
+grpcurl -plaintext -H "x-api-key: demo-free-key" localhost:8080 describe echo.v1.Echo
+
+# Unary
+# (google.protobuf.StringValue's JSON form is a plain string)
+grpcurl -plaintext -H "x-api-key: demo-free-key" -d '"hello"' \
+  localhost:8080 echo.v1.Echo/Say
+# "echo: hello"
+
+# Server streaming: one message per word
+grpcurl -plaintext -H "x-api-key: demo-free-key" -d '"one two three"' \
+  localhost:8080 echo.v1.Echo/Split
+
+# Bidirectional streaming: type one JSON message per line, Ctrl-D to finish
+grpcurl -plaintext -H "x-api-key: demo-free-key" -d @ localhost:8080 echo.v1.Echo/Chat
+"first"
+"second"
+
+# Health
+grpcurl -plaintext -H "x-api-key: demo-free-key" -d '{"service":"echo.v1.Echo"}' \
+  localhost:8080 grpc.health.v1.Health/Check
+
+# Gateway errors are gRPC statuses
+grpcurl -plaintext localhost:8080 echo.v1.Echo/Say
+# ERROR: Code: Unauthenticated ...
+```
+
+Over TLS, drop `-plaintext` and pass `-cacert` (and `-cert` / `-key` for mTLS).
 
 ## Request and response transformation
 
@@ -2536,6 +2753,7 @@ The image exposes port `8080`, matching the default `server.listen_addr` in [`co
 
 - **`gatekeeper`** — built from the [`Dockerfile`](Dockerfile), same as above.
 - **`redis`** (`redis:alpine`) — backs the rate limiter's shared counters.
+- **`grpc-echo`** — the example gRPC backend from [`examples/grpc-echo`](examples/grpc-echo), behind an `echo.v1.Echo` route. See [Trying it out with grpcurl](#trying-it-out-with-grpcurl).
 - **`mock-backend`** — a tiny standalone HTTP server in [`mockbackend/`](mockbackend/) that echoes back the request it received as JSON, standing in for a real upstream so requests have somewhere to be proxied to. It also serves a WebSocket echo endpoint at `/ws/echo` (see [WebSocket proxying](#websocket-proxying)), and acts as a tiny OAuth2 authorization server: it issues opaque test tokens at `/_oauth/tokens` and answers introspection requests at `/oauth/introspect` (see [OAuth2 token introspection](#oauth2-token-introspection)).
 
 Gatekeeper runs against [`configs/config.docker.yaml`](configs/config.docker.yaml) inside the stack (mounted over the image's baked-in config), not `configs/config.yaml`. It's identical except `storage.redis.addr` points at `redis:6379` and every route's `target` points at `http://mock-backend:9000` — both reached by their compose service name rather than `localhost`, since each service is its own container on the compose network — and `/api/orders` is validated against [`examples/openapi/orders.yaml`](examples/openapi/orders.yaml), which the compose file mounts into the container. See [OpenAPI request validation](#trying-it-out-2) for requests to try. `/api/secure` takes OAuth2 bearer tokens, checked with the mock backend's introspection endpoint; the client secret both services share comes from the environment (`GATEKEEPER_INTROSPECTION_SECRET`, with a demo default), never from a config file. See [Trying introspection with the mock server](#trying-introspection-with-the-mock-server).
@@ -2661,7 +2879,7 @@ gatekeeper_tls_certificate_reloads_total{result="success"} 2
 
 The TLS metrics (`gatekeeper_tls_*`, `gatekeeper_mtls_verifications_total`) only appear with `tls.enabled`. See the table in [TLS metrics](#tls-metrics) for what each one means.
 
-Per-backend load-balancing metrics (`gatekeeper_backend_*`, `gatekeeper_route_backends_in_rotation`) are described in [Load balancing metrics](#load-balancing-metrics). Admin API metrics (`gatekeeper_admin_*`) are described in [Admin metrics](#admin-metrics). Access control metrics (`gatekeeper_access_control_*`) are described in [Logging, metrics, and tracing](#logging-metrics-and-tracing). Traffic split metrics (`gatekeeper_variant_*`) are described in [Logs, metrics, and tracing](#logs-metrics-and-tracing). Fault injection metrics (`gatekeeper_fault*`) are described in [Fault injection](#logs-metrics-and-tracing-1). Request validation metrics (`gatekeeper_validation_*`) are described in [OpenAPI request validation](#logs-metrics-and-tracing-2). Token introspection metrics (`gatekeeper_introspection_*`) are described in [Introspection metrics, logs, and traces](#introspection-metrics-logs-and-traces). `gatekeeper_transforms_applied_total` is described in [Caching, tracing, and metrics](#caching-tracing-and-metrics).
+Per-backend load-balancing metrics (`gatekeeper_backend_*`, `gatekeeper_route_backends_in_rotation`) are described in [Load balancing metrics](#load-balancing-metrics). Admin API metrics (`gatekeeper_admin_*`) are described in [Admin metrics](#admin-metrics). Access control metrics (`gatekeeper_access_control_*`) are described in [Logging, metrics, and tracing](#logging-metrics-and-tracing). Traffic split metrics (`gatekeeper_variant_*`) are described in [Logs, metrics, and tracing](#logs-metrics-and-tracing). Fault injection metrics (`gatekeeper_fault*`) are described in [Fault injection](#logs-metrics-and-tracing-1). Request validation metrics (`gatekeeper_validation_*`) are described in [OpenAPI request validation](#logs-metrics-and-tracing-2). Token introspection metrics (`gatekeeper_introspection_*`) are described in [Introspection metrics, logs, and traces](#introspection-metrics-logs-and-traces). gRPC metrics (`gatekeeper_grpc_*`) are described in [gRPC logs, metrics, and tracing](#grpc-logs-metrics-and-tracing). `gatekeeper_transforms_applied_total` is described in [Caching, tracing, and metrics](#caching-tracing-and-metrics).
 
 **Client labels never contain API keys.** With `rate_limit.scope: api_key`, the `client` label of `gatekeeper_requests_allowed_total`, `gatekeeper_requests_rejected_total`, and `gatekeeper_limiter_remaining` is the key's *fingerprint*: `key:` followed by the first 12 hex characters of its SHA-256. Rate limiter log lines use the same fingerprint. It stays the same across restarts and replicas, so the series continue, and you can work out which key it is without the key ever appearing in Prometheus:
 
@@ -2914,14 +3132,14 @@ Once a token is cached, authenticating a request with it costs about 3µs for th
 
 ## Architecture Decisions
 
-Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed — live in [`docs/adr/`](docs/adr/).
+Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed, why gRPC is proxied transparently and how gateway errors map to gRPC statuses — live in [`docs/adr/`](docs/adr/).
 
 ## Configuration reference
 
 See the fully-commented [`configs/config.yaml`](configs/config.yaml) for every field. The shape at a glance:
 
 ```yaml
-server:      { listen_addr, read_timeout, write_timeout, idle_timeout }
+server:      { listen_addr, read_timeout, write_timeout, idle_timeout, http2: { allow_h2c, max_concurrent_streams, max_header_list_size, max_read_frame_size, idle_timeout, drain_timeout } }
 storage:     { backend: memory|redis, redis: { addr, password, db, dial_timeout } }
 rate_limit:  { algorithm, scope: api_key|ip|header, header_name, tiers: {...}, clients: {...} }
 auth:        { enabled, header, api_keys: [...], jwt: { algorithm: HS256|RS256, secret | secret_env, public_key_file, issuer, audience, leeway, client_id_claim, tier_claim }, mtls: { identity_field: cn|san_dns|serial, tiers: { <tier>: { cn: [...], ou: [...] } } }, introspection: { endpoint, client_id, client_secret_env | client_secret_file, timeout, required_scopes, required_audience, issuer, leeway, identity_field: sub|client_id|username, tier_claim, tier_scopes: [ { scope, tier } ], forward_claims: { <claim>: <header> }, cache_ttl, negative_cache_ttl, on_error: fail_closed|stale_while_error, max_stale, max_response_bytes, max_idle_conns, max_conns, circuit_breaker: { failure_threshold, open_duration }, per_ip_rate_limit: { requests_per_second, burst }, use_in_either, allow_insecure_http } }
@@ -2937,6 +3155,7 @@ access_control: { mode: off|denylist|allowlist_only, allow: [...], deny: [...], 
              # per route: access_control: { mode, allow, deny, deny_status }
 fault_injection: { global_enabled, environment: production|staging|development|test, exempt_paths: [...] }
              # per route: fault_injection: { enabled, delay: { percentage, fixed | min, max }, abort: { percentage, status }, connection_reset: { percentage }, match: { header: { name, value }, path_prefixes, methods, variants, backends, clients: { tiers, api_keys, cidrs } }, max_duration, count_as_backend_failure, allow_full_abort }
+             # per route: grpc: { enabled, match: [ { service | method | prefix } ], backend_h2c, max_message_bytes, timeout, max_stream_duration, stream_idle_timeout, max_concurrent_streams, max_concurrent_streams_per_client, stream_message_rate: { messages_per_second, burst }, allow_reflection, methods: [ { service | method, timeout, rate_limit: { requests_per_second, burst }, retry_on_unavailable, max_message_bytes, stream_message_rate } ] }; health_check: { type: http|grpc, grpc_service }
              # per route: validation: { enabled, openapi_file, mode: enforce|report_only, reject_status: 400|422, reject_unknown_operations, validate_content_type, validate_non_json_bodies, max_body_bytes, max_json_depth, timeout }
 admin:       { enabled, listen, tokens: [ { id, sha256 } ], mtls: { enabled, allowed_cns: [...] }, allowed_cidrs: [...], tls: { ...same as tls... }, auth_failures: { max_failures, window }, read_timeout, write_timeout, idle_timeout, max_body_bytes, audit_log }
 ```
