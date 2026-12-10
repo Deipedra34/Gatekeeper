@@ -21,7 +21,7 @@
 #
 # gRPC calls to echo.v1.Echo go to the example gRPC echo backend
 # (examples/grpc-echo), over the same port (the demo allows h2c):
-#   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '{"value":"hi"}' \
+#   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '"hi"' \
 #     localhost:8080 echo.v1.Echo/Say
 #
 # See README.md for more.

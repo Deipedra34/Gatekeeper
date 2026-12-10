@@ -114,7 +114,7 @@ routes:
   # describe it. Calls are authenticated with the x-api-key metadata and
   # rate limited like any request: one token per call. See README.md, "gRPC".
   #   grpcurl -plaintext -H "x-api-key: demo-free-key" localhost:8080 list
-  #   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '{"value":"one two three"}' localhost:8080 echo.v1.Echo/Split
+  #   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '"one two three"' localhost:8080 echo.v1.Echo/Split
   - target: "http://grpc-echo:50051"
     grpc:
       enabled: true
