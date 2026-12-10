@@ -21,8 +21,9 @@
 | Fault injection | Whether any fault injection rule is in force (red while one is), rules in force per route, and faults injected per second by route and type | `gatekeeper_fault_injection_active`, `gatekeeper_fault_injection_rules`, `gatekeeper_faults_injected_total` |
 | Request validation | OpenAPI validation results per route (passed, rejected, report_only, unmatched), rejections and report-only violations by reason, and validation latency p50/p95/p99 | `gatekeeper_validation_requests_total`, `gatekeeper_validation_rejected_total`, `gatekeeper_validation_report_only_violations_total`, `gatekeeper_validation_duration_seconds` |
 | Token introspection | The introspection endpoint's circuit breaker (red while open), calls by result, cache lookups by result with the hit ratio, call latency p50/p95/p99, and auth decisions on introspection routes with per-IP refusals | `gatekeeper_introspection_circuit_breaker_state`, `gatekeeper_introspection_calls_total`, `gatekeeper_introspection_cache_total`, `gatekeeper_introspection_duration_seconds`, `gatekeeper_auth_requests_total`, `gatekeeper_introspection_rate_limited_total` |
+| gRPC | gRPC calls by status code (the gateway's own refusals included) and by method, the server-error ratio per method, call latency p50/p95/p99 and p95 per method, active streams, messages per second in each direction, and bytes per second | `gatekeeper_grpc_requests_total`, `gatekeeper_grpc_request_duration_seconds`, `gatekeeper_grpc_active_streams`, `gatekeeper_grpc_messages_received_total`, `gatekeeper_grpc_messages_sent_total`, `gatekeeper_grpc_bytes_total` |
 
-The dashboard has four variables at the top: **Data source** (any Prometheus data source), **Tier**, **Client**, and **Route**. Tier and Client filter the rate-limiting panels, and Route filters the latency, cache, and retry panels.
+The dashboard has four variables at the top: **Data source** (any Prometheus data source), **Tier**, **Client**, and **Route**. Tier and Client filter the rate-limiting panels, and Route filters the latency, cache, retry, and gRPC panels.
 
 ## 1. Have Prometheus scrape Gatekeeper
 
