@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 
+	"gatekeeper/internal/config"
 	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
 )
@@ -120,6 +121,15 @@ func (c *grpcCall) callTimeout() time.Duration {
 	return c.rt.grpc.timeout
 }
 
+// messageRate is the call's limit on client messages per second, the
+// method's override first; nil for none.
+func (c *grpcCall) messageRate() *config.MessageRate {
+	if c.method != nil && c.method.messageRate != nil {
+		return c.method.messageRate
+	}
+	return c.rt.grpc.messageRate
+}
+
 // maxMessageBytes is the call's message size limit, the method's
 // override first.
 func (c *grpcCall) maxMessageBytes() int64 {
@@ -162,9 +172,13 @@ func (c *grpcCall) serve() {
 // half-closes the stream, then closes pw so the backend sees the end of
 // the stream too. A broken client stream ends the call.
 func (c *grpcCall) relayRequest(pw *io.PipeWriter) {
+	bucket := newMessageBucket(c.messageRate(), time.Now())
 	st, err := grpcwire.Relay(pw, c.req.Body, grpcwire.RelayOptions{
 		MaxMessageBytes: c.maxMessageBytes(),
 		OnMessage: func(int64) error {
+			if bucket != nil && !bucket.allow(time.Now()) {
+				return errMessageRate
+			}
 			c.recvMsgs.Add(1)
 			return nil
 		},
@@ -368,6 +382,8 @@ func (c *grpcCall) end(cause error) {
 	switch {
 	case errors.As(cause, &tooLarge):
 		c.fail(codes.ResourceExhausted, "request message larger than the gateway allows")
+	case errors.Is(cause, errMessageRate):
+		c.fail(codes.ResourceExhausted, errMessageRate.Error())
 	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration):
 		c.fail(codes.DeadlineExceeded, cause.Error())
 	case errors.Is(cause, context.Canceled):
