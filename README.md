@@ -2998,6 +2998,17 @@ What's covered:
   - Identity by `sub`, `client_id`, or `username`; tiers from a claim or scopes; claim forwarding with client-sent copies stripped on every route and unsafe values dropped; `either` routes trying introspection last; health checks let through without a call; rate limiting by introspected identity and tier.
   - `https` enforced, credentials in the endpoint URL refused, secrets from an env var or file (never quoted in errors), and forwarded header names validated.
   - Through the gateway: access control blocking before any call, WebSocket handshakes introspected once, validation seeing the forwarded claims, reloads keeping or replacing the introspector (and keeping it when a reload fails), tokens absent from logs and spans, span attributes, metrics, the admin endpoint, and api_key routes unchanged.
+- gRPC proxying (`internal/grpcwire`, `internal/proxy/grpc_*_test.go`, `internal/gateway/grpc_test.go`, `internal/server/http2_test.go` and `grpc_tls_test.go`, `internal/lb/grpchealth_test.go`, `internal/middleware/grpc_test.go`, `internal/config/grpc_test.go`, `examples/grpc-echo`), with real grpc-go clients and backends. Every relay test checks with [goleak](https://github.com/uber-go/goleak) that no goroutine outlives the call, and the suite runs under `-race`:
+  - Unary, server-streaming, client-streaming, and bidirectional calls, each message flushed as it arrives, and messages larger than the relay's buffer.
+  - Metadata (binary values included), headers, trailers, `grpc-status`, `grpc-message`, and status details passing through, for trailers-only and streamed answers.
+  - Deadlines reaching the backend, route and per-method timeouts, malformed `grpc-timeout`, and cancellation both ways, including a backend ending a call while the client's side is still open.
+  - Gateway refusals as gRPC statuses: rate limits (one token per call, and per-method limits), missing or bad API keys, JWTs, and introspected tokens, blocked addresses, no healthy backend, an open circuit, and unrouted methods.
+  - Routing by service, method, and prefix with their precedence, by path prefix and host; plain HTTP never reaching a gRPC route; gRPC calls never cached.
+  - Message size limits both ways, per-route and per-client stream caps, the idle timeout on a quiet stream, `max_stream_duration` on a busy one, and the message rate.
+  - Load balancing per call with streams pinned to their backend, breakers ignoring long streams, client cancellations, and application errors, and retries only for unary calls on methods that allow them, only on `UNAVAILABLE` before any response.
+  - `grpc.health.v1` probes, reflection blocked and allowed, fault injection, traffic split guardrails judging gRPC statuses, and a backend draining after a reload.
+  - ALPN offering `h2` and `http/1.1`, h2c only with `allow_h2c`, the advertised HTTP/2 limits, GOAWAY on graceful shutdown, the drain then `UNAVAILABLE`, and gRPC over TLS with mTLS to a TLS backend.
+  - Tracing attributes and context propagation, metrics and their label bound, the `grpc_status` log field with no metadata values or payloads in logs, the admin backend view, reloads keeping open streams, and the metrics and health endpoints never handled as gRPC.
 - A full end-to-end test (`TestGateway_EndToEnd`) that wires config → storage → limiters → the whole middleware chain → the proxy, then drives it through auth, CORS, per-tier rate limiting, and routing together, not in isolation.
 
 ## Load testing
