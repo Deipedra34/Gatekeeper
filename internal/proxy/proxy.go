@@ -86,6 +86,9 @@ type route struct {
 	// results.
 	validator       *validation.Validator
 	validationStats *validation.Stats
+
+	// grpc is set on a gRPC route (grpc.enabled); nil otherwise.
+	grpc *grpcSettings
 }
 
 // Router dispatches requests to the backend whose route matches, based
@@ -259,6 +262,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			variants:         variants,
 			validator:        validator,
 			validationStats:  validationStats,
+			grpc:             newGRPCSettings(rt),
 		})
 	}
 	r.specs = specs
@@ -655,8 +659,21 @@ func (rec *responseRecorder) flushTo(w http.ResponseWriter) {
 // over path-prefix routes; among path-prefix routes, the longest
 // matching prefix wins so a more specific route (e.g. "/api/users/vip")
 // beats a more general one (e.g. "/api/users").
+//
+// A gRPC call is first matched against gRPC routes' service and method
+// rules (see matchGRPC), then by host and path like any request. Other
+// requests never match a gRPC route.
 func (r *Router) match(req *http.Request) *route {
+	grpcCall := isGRPCCall(req)
+	if grpcCall {
+		if rt := r.matchGRPC(req); rt != nil {
+			return rt
+		}
+	}
 	for i := range r.routes {
+		if r.routes[i].grpc != nil && !grpcCall {
+			continue
+		}
 		if r.routes[i].host != "" && r.routes[i].host == req.Host {
 			return &r.routes[i]
 		}
@@ -665,7 +682,7 @@ func (r *Router) match(req *http.Request) *route {
 	var best *route
 	for i := range r.routes {
 		rt := &r.routes[i]
-		if rt.pathPrefix == "" {
+		if rt.pathPrefix == "" || (rt.grpc != nil && !grpcCall) {
 			continue
 		}
 		if !pathHasPrefix(req.URL.Path, rt.pathPrefix) {
