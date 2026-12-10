@@ -51,6 +51,9 @@ type grpcCall struct {
 	// Messages and bytes relayed: received from the client, sent to it.
 	recvMsgs, sentMsgs   atomic.Int64
 	recvBytes, sentBytes atomic.Int64
+
+	// lastActive is when a message last crossed the call (unix nanos).
+	lastActive atomic.Int64
 }
 
 // errCallEnded is the cause a call's context gets when the relay is done
@@ -105,6 +108,7 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	c.ctx, stop = context.WithDeadlineCause(c.ctx, deadline, cause)
 	defer stop()
 	c.deadlineAt = deadline
+	defer c.watchIdle(rt.grpc.idleTimeout)()
 
 	c.serve()
 }
@@ -283,6 +287,7 @@ func (c *grpcCall) relayRequest(pw *io.PipeWriter, src io.Reader) {
 			if bucket != nil && !bucket.allow(time.Now()) {
 				return errMessageRate
 			}
+			c.touch()
 			c.recvMsgs.Add(1)
 			return nil
 		},
@@ -377,6 +382,7 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 	st, err := grpcwire.Relay(c.w, resp.Body, grpcwire.RelayOptions{
 		MaxMessageBytes: c.maxMessageBytes(),
 		OnMessage: func(int64) error {
+			c.touch()
 			c.sentMsgs.Add(1)
 			return nil
 		},
@@ -536,7 +542,8 @@ func (c *grpcCall) end(cause error) {
 		c.fail(codes.Unavailable, errBackendDrained.Error())
 	case errors.Is(cause, errMessageRate):
 		c.fail(codes.ResourceExhausted, errMessageRate.Error())
-	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration):
+	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration),
+		errors.Is(cause, errStreamIdle):
 		c.fail(codes.DeadlineExceeded, cause.Error())
 	case errors.Is(cause, context.Canceled):
 		c.fail(codes.Canceled, "call cancelled by the client")
