@@ -87,6 +87,11 @@ var errCallEnded = errors.New("proxy: gRPC call ended")
 // wrong on the gateway's side is answered as a gRPC status, never as an
 // HTTP error.
 func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) {
+	// Faults are decided once per call, like once per request on other
+	// routes, and applied to its backend attempts (see roundTrip).
+	if r.faults != nil {
+		req = r.decideFault(rt, req)
+	}
 	ctx, cancel := context.WithCancelCause(req.Context())
 	defer cancel(errCallEnded)
 	c := &grpcCall{r: r, rt: rt, w: w, req: req, ctx: ctx, cancel: cancel,
@@ -316,7 +321,16 @@ func (c *grpcCall) roundTrip(b *lb.Backend, body io.Reader) (*http.Response, err
 	c.attemptSpan = span
 	out := c.outgoing(ctx, b, body)
 	tracing.Inject(ctx, out.Header)
-	resp, err := b.Settings().Transport.RoundTrip(out)
+	// An injected fault takes the place of the backend's answer, just as
+	// on other routes. One that doesn't count as a backend failure is
+	// never reported to the circuit breaker or passive health check, and
+	// injectUncounted has given back the breaker's admission itself.
+	resp, injected, err := c.t.injectUncounted(out, b)
+	if injected {
+		c.reported = true
+	} else {
+		resp, err = c.t.roundTrip(out, b)
+	}
 	if err != nil {
 		errType := tracing.ErrorType(err)
 		span.SetAttributes(tracing.AttrErrorType.String(errType))
@@ -349,6 +363,15 @@ func (c *grpcCall) traceStatus(span trace.Span) {
 func (c *grpcCall) attemptFailed(b *lb.Backend, err error) {
 	if cause := context.Cause(c.ctx); c.ctx.Err() != nil && !errors.Is(cause, errCallEnded) {
 		c.end(cause)
+		return
+	}
+	if errors.Is(err, errFaultReset) {
+		// An injected connection reset: the client's stream is reset
+		// instead of answered, as a dropped backend connection would
+		// leave it.
+		c.report(false)
+		c.setStatus(codes.Unavailable)
+		resetClient(c.w, c.req)
 		return
 	}
 	code, msg := backendErrorStatus(err)
