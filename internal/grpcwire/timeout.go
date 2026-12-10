@@ -70,7 +70,10 @@ func FormatTimeout(d time.Duration) string {
 		{time.Second, 'S'}, {time.Minute, 'M'}, {time.Hour, 'H'},
 	}
 	for _, u := range units {
-		n := (d + u.d - 1) / u.d
+		n := d / u.d
+		if d%u.d != 0 {
+			n++ // rounded up, without overflowing near the largest d
+		}
 		if n < limit {
 			return strconv.FormatInt(int64(n), 10) + string(u.c)
 		}
