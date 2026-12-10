@@ -478,7 +478,12 @@ func (c *grpcCall) relayResponse(resp *http.Response) {
 		// the backend replied. The spec says how clients read those.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		c.report(resp.StatusCode < 500)
-		c.fail(fromBackendHTTPStatus(resp.StatusCode), "backend answered HTTP "+strconv.Itoa(resp.StatusCode))
+		msg := "backend answered HTTP " + strconv.Itoa(resp.StatusCode)
+		if resp.Header.Get(FaultHeader) != "" {
+			// An abort fault answered in the backend's place.
+			msg = "fault injected: HTTP " + strconv.Itoa(resp.StatusCode)
+		}
+		c.fail(fromBackendHTTPStatus(resp.StatusCode), msg)
 		return
 	}
 	if !grpcwire.IsGRPCContentType(resp.Header.Get(grpcwire.HeaderContentType)) {
