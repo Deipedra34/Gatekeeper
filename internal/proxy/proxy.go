@@ -677,7 +677,7 @@ func (rec *responseRecorder) flushTo(w http.ResponseWriter) {
 // rules (see matchGRPC), then by host and path like any request. Other
 // requests never match a gRPC route.
 func (r *Router) match(req *http.Request) *route {
-	grpcCall := isGRPCCall(req)
+	grpcCall := r.isGRPCCall(req)
 	if grpcCall {
 		if rt := r.matchGRPC(req); rt != nil {
 			return rt

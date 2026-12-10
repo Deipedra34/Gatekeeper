@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/fault"
 	"gatekeeper/internal/grpcwire"
 )
 
@@ -173,7 +175,7 @@ func (r *Router) matchGRPC(req *http.Request) *route {
 // route, or one no route matches. A gRPC call matched by a route without
 // a grpc section is proxied as before, errors included.
 func (r *Router) GRPCCallFor(req *http.Request) bool {
-	if !isGRPCCall(req) {
+	if !r.isGRPCCall(req) {
 		return false
 	}
 	rt := r.match(req)
@@ -185,7 +187,7 @@ func (r *Router) GRPCCallFor(req *http.Request) bool {
 // entry sets one: key names that entry ("<route> <method or service>"),
 // so each entry gets buckets of its own.
 func (r *Router) GRPCRateLimitFor(req *http.Request) (key string, limit config.TierLimit, ok bool) {
-	if !isGRPCCall(req) {
+	if !r.isGRPCCall(req) {
 		return "", config.TierLimit{}, false
 	}
 	rt := r.match(req)
@@ -203,5 +205,18 @@ func (r *Router) GRPCRateLimitFor(req *http.Request) (key string, limit config.T
 // entry selector on route.
 func GRPCRateLimitKey(route, selector string) string { return route + " " + selector }
 
-// isGRPCCall reports whether req is a gRPC call, for routing.
-func isGRPCCall(req *http.Request) bool { return grpcwire.IsGRPC(req) }
+// isGRPCCall reports whether req is a gRPC call, for routing: a gRPC
+// request for a method path ("/pkg.Service/Method"). The metrics path
+// and the usual health check paths never are, whatever the request
+// looks like, so gRPC handling never reaches them.
+func (r *Router) isGRPCCall(req *http.Request) bool {
+	if !grpcwire.IsGRPC(req) {
+		return false
+	}
+	path := req.URL.Path
+	if (r.metricsPath != "" && path == r.metricsPath) || slices.Contains(fault.BuiltinExemptPaths, path) {
+		return false
+	}
+	_, _, ok := splitMethod(path)
+	return ok
+}
