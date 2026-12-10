@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 // GRPCHub tracks the gRPC calls in flight on every gRPC route, for the
@@ -14,6 +16,9 @@ type GRPCHub struct {
 	perRoute  map[string]int
 	perClient map[string]int
 	calls     map[*grpcCall]struct{}
+	// closed is set once Shutdown has ended the calls still open: new
+	// ones are refused from then on.
+	closed bool
 }
 
 // NewGRPCHub creates an empty hub.
@@ -31,6 +36,7 @@ func WithGRPCHub(hub *GRPCHub) Option {
 var (
 	errStreamsRoute  = errors.New("too many concurrent streams on this route")
 	errStreamsClient = errors.New("too many concurrent streams for this client")
+	errShuttingDown  = errors.New("gateway is shutting down")
 )
 
 // admit counts c in flight on its route for client, unless that would
@@ -41,6 +47,8 @@ func (h *GRPCHub) admit(c *grpcCall, route, client string, maxRoute, maxClient i
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch {
+	case h.closed:
+		return nil, errShuttingDown
 	case maxRoute > 0 && h.perRoute[route] >= maxRoute:
 		return nil, errStreamsRoute
 	case maxClient > 0 && h.perClient[clientKey] >= maxClient:
@@ -70,4 +78,50 @@ func (h *GRPCHub) Active() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.calls)
+}
+
+// Shutdown drains the gRPC calls in flight: it lets them run for up to
+// drain — the server has already sent every HTTP/2 connection a GOAWAY,
+// so no new ones arrive and clients are moving elsewhere — then ends the
+// ones still open with UNAVAILABLE ("gateway is shutting down"), sent as
+// trailers so each stream closes cleanly, and refuses any that start
+// after that. It returns once no call is left, or with ctx's error if
+// ctx is done first.
+func (h *GRPCHub) Shutdown(ctx context.Context, drain time.Duration) error {
+	deadline := time.NewTimer(drain)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	ended := false
+	for h.Active() > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			h.endAll()
+			ended = true
+		case <-tick.C:
+		}
+	}
+	if !ended {
+		h.mu.Lock()
+		h.closed = true
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+// endAll ends every call in flight with errShuttingDown and refuses new
+// ones.
+func (h *GRPCHub) endAll() {
+	h.mu.Lock()
+	h.closed = true
+	calls := make([]*grpcCall, 0, len(h.calls))
+	for c := range h.calls {
+		calls = append(calls, c)
+	}
+	h.mu.Unlock()
+	for _, c := range calls {
+		c.cancel(errShuttingDown)
+	}
 }

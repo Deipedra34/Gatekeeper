@@ -93,7 +93,11 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 	}
 
 	release, err := r.grpcHub.admit(c, rt.label, grpcClientKey(req), rt.grpc.maxStreams, rt.grpc.maxStreamsPerClient)
-	if err != nil {
+	switch {
+	case errors.Is(err, errShuttingDown):
+		c.fail(codes.Unavailable, err.Error())
+		return
+	case err != nil:
 		c.fail(codes.ResourceExhausted, err.Error())
 		return
 	}
@@ -538,8 +542,8 @@ func (c *grpcCall) end(cause error) {
 	switch {
 	case errors.As(cause, &tooLarge):
 		c.fail(codes.ResourceExhausted, "request message larger than the gateway allows")
-	case errors.Is(cause, errBackendDrained):
-		c.fail(codes.Unavailable, errBackendDrained.Error())
+	case errors.Is(cause, errBackendDrained), errors.Is(cause, errShuttingDown):
+		c.fail(codes.Unavailable, cause.Error())
 	case errors.Is(cause, errMessageRate):
 		c.fail(codes.ResourceExhausted, errMessageRate.Error())
 	case errors.Is(cause, errClientDeadline), errors.Is(cause, errRouteTimeout), errors.Is(cause, errMaxStreamDuration),

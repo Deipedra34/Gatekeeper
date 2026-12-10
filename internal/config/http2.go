@@ -24,7 +24,15 @@ const (
 	// minHTTP2HeaderListSize keeps max_header_list_size from being set so
 	// low that ordinary requests can't get through.
 	minHTTP2HeaderListSize = 4 << 10
+
+	// DefaultHTTP2DrainTimeout is how long open gRPC streams may go on
+	// after a shutdown's GOAWAY.
+	DefaultHTTP2DrainTimeout = 5 * time.Second
 )
+
+// ShutdownTimeout is the window a graceful shutdown (SIGINT/SIGTERM) has
+// to drain the listeners before connections are dropped.
+const ShutdownTimeout = 10 * time.Second
 
 // HTTP2Config holds the HTTP/2 limits of the main listener. HTTP/2 is
 // negotiated over TLS (ALPN "h2"); these settings apply to it whenever
@@ -55,6 +63,12 @@ type HTTP2Config struct {
 	// IdleTimeout closes an HTTP/2 connection that has had no open stream
 	// for this long, with a GOAWAY. Defaults to server.idle_timeout.
 	IdleTimeout Duration `yaml:"idle_timeout"`
+
+	// DrainTimeout is how long, after a graceful shutdown sent every
+	// HTTP/2 connection a GOAWAY, gRPC streams still open may go on
+	// before the gateway ends them with UNAVAILABLE so the shutdown can
+	// finish. Defaults to 5s; must stay below the 10s shutdown window.
+	DrainTimeout Duration `yaml:"drain_timeout"`
 }
 
 func (h *HTTP2Config) applyDefaults(server ServerConfig) {
@@ -69,6 +83,9 @@ func (h *HTTP2Config) applyDefaults(server ServerConfig) {
 	}
 	if h.IdleTimeout.Duration == 0 {
 		h.IdleTimeout = server.IdleTimeout
+	}
+	if h.DrainTimeout.Duration == 0 {
+		h.DrainTimeout.Duration = DefaultHTTP2DrainTimeout
 	}
 }
 
@@ -91,6 +108,9 @@ func (h HTTP2Config) validate() error {
 	}
 	if h.IdleTimeout.Duration < 0 {
 		return fmt.Errorf("server.http2.idle_timeout must be >= 0")
+	}
+	if h.DrainTimeout.Duration < 0 || h.DrainTimeout.Duration >= ShutdownTimeout {
+		return fmt.Errorf("server.http2.drain_timeout must be >= 0 and below the %s shutdown window", ShutdownTimeout)
 	}
 	return nil
 }

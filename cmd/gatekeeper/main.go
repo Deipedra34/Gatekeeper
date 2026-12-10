@@ -20,10 +20,12 @@
 // listener (127.0.0.1:9090 by default); its POST /admin/v1/reload does
 // exactly what SIGHUP does.
 //
-// On SIGINT/SIGTERM the server stops accepting connections, finishes
-// in-flight requests, and closes proxied WebSocket connections with a
-// Close frame, all within a 10s shutdown window, then flushes any
-// buffered trace spans (up to 5s more).
+// On SIGINT/SIGTERM the server stops accepting connections, sends every
+// HTTP/2 connection a GOAWAY, finishes in-flight requests, closes
+// proxied WebSocket connections with a Close frame, and ends gRPC
+// streams still open after server.http2.drain_timeout with UNAVAILABLE,
+// all within a 10s shutdown window, then flushes any buffered trace
+// spans (up to 5s more).
 package main
 
 import (
@@ -153,7 +155,7 @@ func main() {
 	<-ctx.Done()
 
 	log.Println("gatekeeper: shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
 	defer cancel()
 
 	// Upgraded WebSocket connections are hijacked, so srv.Shutdown
@@ -161,6 +163,13 @@ func main() {
 	// alongside draining ordinary requests.
 	wsDone := make(chan error, 1)
 	go func() { wsDone <- gw.ShutdownWebSockets(shutdownCtx) }()
+
+	// srv.Shutdown sends every HTTP/2 connection a GOAWAY and then waits
+	// for the streams on it, gRPC calls included; this ends the calls
+	// still open after server.http2.drain_timeout, cleanly, so that wait
+	// fits in the shutdown window.
+	grpcDone := make(chan error, 1)
+	go func() { grpcDone <- gw.ShutdownGRPC(shutdownCtx) }()
 
 	// The admin listener drains alongside the main one.
 	adminDone := make(chan error, 1)
@@ -180,6 +189,9 @@ func main() {
 	}
 	if err := <-wsDone; err != nil {
 		log.Printf("gatekeeper: websocket connections did not close in time and were dropped: %v", err)
+	}
+	if err := <-grpcDone; err != nil {
+		log.Printf("gatekeeper: gRPC streams did not close in time and were dropped: %v", err)
 	}
 	gw.Close() // stop backend health checks
 

@@ -268,6 +268,18 @@ func (g *Gateway) ShutdownWebSockets(ctx context.Context) error {
 	return g.wsHub.Shutdown(ctx)
 }
 
+// ShutdownGRPC drains proxied gRPC calls: those still open drain_timeout
+// (server.http2.drain_timeout) after it starts are ended with
+// UNAVAILABLE, as trailers, and new ones are refused. Run it alongside
+// the HTTP server's Shutdown, which sends every HTTP/2 connection a
+// GOAWAY first and then waits for these calls to finish. Calls still
+// open when ctx is done are left to the server, and ctx's error is
+// returned.
+func (g *Gateway) ShutdownGRPC(ctx context.Context) error {
+	drain := g.Config().Server.HTTP2.WithDefaults(g.Config().Server).DrainTimeout.Duration
+	return g.grpcHub.Shutdown(ctx, drain)
+}
+
 // Reload re-reads and validates the config file the gateway was started
 // with, then atomically swaps the resulting pipeline into place. If the
 // file is missing, malformed, or fails validation, the active pipeline is
