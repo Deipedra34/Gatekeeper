@@ -1,0 +1,117 @@
+package middleware
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"strings"
+
+	"gatekeeper/internal/grpcwire"
+)
+
+// maxGRPCErrorMessage bounds the grpc-message taken from an error body.
+const maxGRPCErrorMessage = 512
+
+type grpcCallKey struct{}
+
+// IsGRPCCall reports whether the request carrying ctx is a gRPC call the
+// gateway answers as gRPC (see GRPCErrors).
+func IsGRPCCall(ctx context.Context) bool {
+	v, _ := ctx.Value(grpcCallKey{}).(bool)
+	return v
+}
+
+// GRPCErrors makes every error the gateway itself answers a gRPC call
+// with a proper gRPC status instead of an HTTP error body. isGRPC decides
+// which requests that applies to — normally the router's GRPCCallFor: a
+// gRPC call on a gRPC route, or one no route matches. Other requests,
+// gRPC-looking or not, pass through untouched, so routes without a grpc
+// section behave exactly as before.
+//
+// An HTTP error written further down the chain — 403 from access
+// control, 401 from auth, 429 from the rate limiter, 503 for no healthy
+// backend — becomes a trailers-only response: HTTP 200, content-type
+// application/grpc, grpc-status mapped from the HTTP status (see
+// grpcwire.FromHTTPStatus), and the error text as grpc-message. Headers
+// set along the way (Retry-After, X-RateLimit-*, WWW-Authenticate, the
+// request ID) go out with it as response metadata. Responses that are
+// already gRPC (the relay's own) pass through as written.
+//
+// It runs right inside the tracing handler, before access control, so
+// even a blocked address gets a gRPC answer.
+func GRPCErrors(isGRPC func(*http.Request) bool) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !grpcwire.IsGRPC(r) || isGRPC == nil || !isGRPC(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			gw := &grpcErrorWriter{ResponseWriter: w}
+			next.ServeHTTP(gw, r.WithContext(context.WithValue(r.Context(), grpcCallKey{}, true)))
+			gw.finish()
+		})
+	}
+}
+
+// grpcErrorWriter turns an HTTP error response into a trailers-only gRPC
+// response, and passes a gRPC response through.
+type grpcErrorWriter struct {
+	http.ResponseWriter
+	decided     bool
+	intercepted bool
+	status      int
+	body        bytes.Buffer
+}
+
+func (w *grpcErrorWriter) WriteHeader(status int) {
+	if w.decided {
+		if !w.intercepted {
+			w.ResponseWriter.WriteHeader(status)
+		}
+		return
+	}
+	if status < http.StatusOK {
+		w.ResponseWriter.WriteHeader(status) // informational: not the answer
+		return
+	}
+	w.decided = true
+	if status == http.StatusOK || grpcwire.IsGRPCContentType(w.Header().Get(grpcwire.HeaderContentType)) {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.intercepted, w.status = true, status
+}
+
+func (w *grpcErrorWriter) Write(b []byte) (int, error) {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.intercepted {
+		return w.ResponseWriter.Write(b)
+	}
+	if room := maxGRPCErrorMessage - w.body.Len(); room > 0 {
+		w.body.Write(b[:min(len(b), room)])
+	}
+	return len(b), nil
+}
+
+func (w *grpcErrorWriter) Flush() {
+	if w.decided && !w.intercepted {
+		_ = http.NewResponseController(w.ResponseWriter).Flush()
+	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *grpcErrorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// finish writes the trailers-only response for an intercepted error.
+func (w *grpcErrorWriter) finish() {
+	if !w.intercepted {
+		return
+	}
+	msg := strings.TrimSpace(w.body.String())
+	if msg == "" {
+		msg = http.StatusText(w.status)
+	}
+	grpcwire.WriteTrailersOnly(w.ResponseWriter, grpcwire.FromHTTPStatus(w.status), msg)
+}

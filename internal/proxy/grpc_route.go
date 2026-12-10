@@ -124,5 +124,17 @@ func (r *Router) matchGRPC(req *http.Request) *route {
 	return nil
 }
 
+// GRPCCallFor reports whether req is a gRPC call the gateway answers as
+// gRPC, using the same matching rules as ServeHTTP: one headed for a gRPC
+// route, or one no route matches. A gRPC call matched by a route without
+// a grpc section is proxied as before, errors included.
+func (r *Router) GRPCCallFor(req *http.Request) bool {
+	if !isGRPCCall(req) {
+		return false
+	}
+	rt := r.match(req)
+	return rt == nil || rt.grpc != nil
+}
+
 // isGRPCCall reports whether req is a gRPC call, for routing.
 func isGRPCCall(req *http.Request) bool { return grpcwire.IsGRPC(req) }

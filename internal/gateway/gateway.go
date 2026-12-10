@@ -419,7 +419,12 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	g.logTrafficSplits(router.SplitRoutes())
 	g.logValidation(router.Validators())
 
-	mws := []middleware.Middleware{middleware.RequestMetrics(g.metrics, router.RouteLabelFor)}
+	mws := []middleware.Middleware{
+		// Outermost but for tracing, so every refusal of a gRPC call —
+		// access control's included — reaches the client as a gRPC status.
+		middleware.GRPCErrors(router.GRPCCallFor),
+		middleware.RequestMetrics(g.metrics, router.RouteLabelFor),
+	}
 	if access != nil {
 		// As early as possible, so a blocked address costs one list
 		// lookup: no request ID, no per-request log line, and nothing
