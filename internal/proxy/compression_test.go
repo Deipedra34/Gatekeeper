@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,13 +14,18 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/ratelimiter/store"
+	"gatekeeper/internal/tracing"
 )
 
 // jsonPayload is a few KiB of repetitive JSON, well over the default
@@ -355,4 +361,71 @@ func withHeaders(req *http.Request, pairs ...string) *http.Request {
 		req.Header.Set(pairs[i], pairs[i+1])
 	}
 	return req
+}
+
+// spanAttrs serves req through router inside a server span and returns
+// the attributes the span ended with.
+func spanAttrs(t *testing.T, router http.Handler, acceptEncoding string) map[attribute.Key]string {
+	t.Helper()
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	ctx, span := tp.Tracer("test").Start(context.Background(), "server")
+	req := httptest.NewRequest(http.MethodGet, "/items", nil).WithContext(ctx)
+	if acceptEncoding != "" {
+		req.Header.Set("Accept-Encoding", acceptEncoding)
+	}
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	span.End()
+
+	attrs := map[attribute.Key]string{}
+	for _, s := range sr.Ended() {
+		if s.Name() != "server" {
+			continue // the proxy's own client spans
+		}
+		for _, a := range s.Attributes() {
+			attrs[a.Key] = a.Value.Emit()
+		}
+		return attrs
+	}
+	t.Fatal("no server span")
+	return nil
+}
+
+func TestCompression_MetricsAndSpanAttributes(t *testing.T) {
+	b := newCompBackend(t, nil)
+	m := metrics.New()
+	router := newCompRouter(t, noRetryProxyConfig(), m, nil, compRoute(b.srv.URL))
+
+	attrs := spanAttrs(t, router, "gzip")
+	assert.Equal(t, "true", attrs[tracing.AttrResponseCompressed])
+	assert.Equal(t, "gzip", attrs[tracing.AttrResponseEncoding])
+	assert.NotContains(t, attrs, tracing.AttrCompressionSkip)
+
+	attrs = spanAttrs(t, router, "")
+	assert.Equal(t, "false", attrs[tracing.AttrResponseCompressed])
+	assert.Equal(t, "identity", attrs[tracing.AttrResponseEncoding])
+	assert.Equal(t, "client_no_support", attrs[tracing.AttrCompressionSkip])
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.CompressionResponses.WithLabelValues("/", "gzip")))
+	assert.Equal(t, float64(len(jsonPayload)), testutil.ToFloat64(m.CompressionBytesIn.WithLabelValues("/", "gzip")))
+	out := testutil.ToFloat64(m.CompressionBytesOut.WithLabelValues("/", "gzip"))
+	assert.Greater(t, out, 0.0)
+	assert.Less(t, out, float64(len(jsonPayload)))
+	assert.Equal(t, 1, testutil.CollectAndCount(m.CompressionRatio))
+	assert.Equal(t, 1, testutil.CollectAndCount(m.CompressionDuration))
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.CompressionSkipped.WithLabelValues("/", "client_no_support")))
+}
+
+func TestCompression_RoutesWithoutItRecordNothing(t *testing.T) {
+	b := newCompBackend(t, nil)
+	m := metrics.New()
+	router := newCompRouter(t, noRetryProxyConfig(), m, nil, config.Route{PathPrefix: "/", Target: b.srv.URL})
+
+	attrs := spanAttrs(t, router, "gzip")
+	assert.NotContains(t, attrs, tracing.AttrResponseCompressed)
+	assert.NotContains(t, attrs, tracing.AttrResponseEncoding)
+	assert.Zero(t, testutil.CollectAndCount(m.CompressionResponses))
+	assert.Zero(t, testutil.CollectAndCount(m.CompressionSkipped))
 }
