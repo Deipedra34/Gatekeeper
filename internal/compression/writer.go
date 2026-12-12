@@ -327,6 +327,19 @@ func (cw *Writer) Close() error {
 	return err
 }
 
+// Discard abandons the response without writing anything more, for a
+// client connection that's about to be reset; the encoder still goes
+// back to its pool.
+func (cw *Writer) Discard() {
+	cw.buf = nil
+	if cw.state == stateCompressing {
+		cw.enc.Reset(io.Discard)
+		Release(cw.encoding, cw.policy.levels[cw.encoding], cw.enc)
+		cw.enc = nil
+	}
+	cw.state = statePassthrough
+}
+
 // Result is what became of the response; complete once Close has run.
 func (cw *Writer) Result() Result { return cw.result }
 

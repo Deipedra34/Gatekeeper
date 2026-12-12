@@ -26,6 +26,7 @@ import (
 	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/circuitbreaker"
+	"gatekeeper/internal/compression"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/lb"
@@ -89,6 +90,10 @@ type route struct {
 
 	// grpc is set on a gRPC route (grpc.enabled); nil otherwise.
 	grpc *grpcSettings
+
+	// compression compresses the route's responses; nil when it has
+	// compression off (see compression.go).
+	compression *compression.Policy
 }
 
 // Router dispatches requests to the backend whose route matches, based
@@ -269,6 +274,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			validator:        validator,
 			validationStats:  validationStats,
 			grpc:             newGRPCSettings(rt),
+			compression:      newCompressionPolicy(rt),
 		})
 	}
 	r.specs = specs
@@ -499,6 +505,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	client := w // as the router got it, for a connection reset
+	cw, w := r.compressWriter(rt, w, req)
 	w, req, vars := r.prepare(rt, w, req)
 
 	// Checked before caching and before the retry transport: an upgrade
@@ -516,7 +523,14 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// An injected connection reset failed the last attempt: nothing was
 	// written, and the client gets the reset instead of an answer.
 	if resetRequested(req) {
+		if cw != nil {
+			cw.Discard()
+		}
 		resetClient(client, req)
+		return
+	}
+	if cw != nil {
+		_ = cw.Close()
 	}
 }
 
