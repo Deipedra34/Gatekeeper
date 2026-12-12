@@ -304,3 +304,55 @@ func TestCompression_TrafficSplitVariantsAreCompressed(t *testing.T) {
 		assert.Equal(t, variant, decode(t, rec))
 	}
 }
+
+func TestCompression_WebSocketsAreNotCompressed(t *testing.T) {
+	srv, handshakes := wsVariantBackend(t)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, compRoute(srv.URL))
+	gw := gatewayFor(t, router)
+
+	c := dialOK(t, "ws"+strings.TrimPrefix(gw.URL, "http")+"/ws", http.Header{"Accept-Encoding": {"gzip, br"}})
+	roundTrip(t, c, strings.Repeat("hello ", 500))
+	assert.Equal(t, int32(1), handshakes.Load())
+}
+
+func TestCompression_ExemptRequestsGetTheirOwnWriter(t *testing.T) {
+	b := newCompBackend(t, nil)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, compRoute(b.srv.URL))
+	router.metricsPath = "/metrics"
+	rt := &router.routes[0]
+
+	for name, req := range map[string]*http.Request{
+		"websocket": withHeaders(httptest.NewRequest(http.MethodGet, "/ws", nil), "Connection", "Upgrade", "Upgrade", "websocket"),
+		"grpc":      grpcRequest(),
+		"metrics":   httptest.NewRequest(http.MethodGet, "/metrics", nil),
+		"health":    httptest.NewRequest(http.MethodGet, "/healthz", nil),
+		"ready":     httptest.NewRequest(http.MethodGet, "/readyz", nil),
+	} {
+		rec := httptest.NewRecorder()
+		cw, w := router.compressWriter(rt, rec, req)
+		assert.Nil(t, cw, name)
+		assert.Same(t, rec, w, name)
+	}
+
+	cw, _ := router.compressWriter(rt, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/items", nil))
+	assert.NotNil(t, cw, "an ordinary request is wrapped")
+
+	for _, path := range []string{"/healthz", "/metrics"} {
+		rec := compGet(router, path, "gzip")
+		assert.Empty(t, rec.Header().Get("Content-Encoding"), path)
+		assert.Equal(t, jsonPayload, rec.Body.String(), path)
+	}
+}
+
+func grpcRequest() *http.Request {
+	req := withHeaders(httptest.NewRequest(http.MethodPost, "/svc.Echo/Say", nil), "Content-Type", "application/grpc")
+	req.ProtoMajor, req.ProtoMinor = 2, 0
+	return req
+}
+
+func withHeaders(req *http.Request, pairs ...string) *http.Request {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		req.Header.Set(pairs[i], pairs[i+1])
+	}
+	return req
+}
