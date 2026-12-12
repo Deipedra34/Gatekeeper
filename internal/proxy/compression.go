@@ -40,3 +40,31 @@ func (r *Router) compressWriter(rt *route, w http.ResponseWriter, req *http.Requ
 	cw := rt.compression.NewWriter(w, req)
 	return cw, cw
 }
+
+// maxDecompressedBytes is rt's request body inflation limit; 0 when it
+// doesn't inflate request bodies.
+func maxDecompressedBytes(rt config.Route) int64 {
+	if !rt.RequestDecompressionEnabled() {
+		return 0
+	}
+	return rt.Compression.MaxDecompressedBytes
+}
+
+// decompressRequest inflates a gzip request body on a route with
+// decompress_requests, before validation and everything after it see the
+// body. ok is false when it answered the request itself: 415 for an
+// encoding other than gzip (naming the one it accepts, as RFC 7694
+// asks), 413 for a body that inflates past max_decompressed_bytes, 400
+// for one that isn't valid gzip.
+func (r *Router) decompressRequest(rt *route, w http.ResponseWriter, req *http.Request) (*http.Request, bool) {
+	out, err := compression.DecompressRequest(req, rt.maxDecompressed)
+	if err == nil {
+		return out, true
+	}
+	status := compression.StatusFor(err)
+	if status == http.StatusUnsupportedMediaType {
+		w.Header().Set("Accept-Encoding", "gzip")
+	}
+	http.Error(w, err.Error(), status)
+	return nil, false
+}

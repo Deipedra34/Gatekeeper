@@ -94,6 +94,9 @@ type route struct {
 	// compression compresses the route's responses; nil when it has
 	// compression off (see compression.go).
 	compression *compression.Policy
+	// maxDecompressed caps gzip request bodies the route inflates; 0
+	// when it forwards request bodies as sent.
+	maxDecompressed int64
 }
 
 // Router dispatches requests to the backend whose route matches, based
@@ -275,6 +278,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			validationStats:  validationStats,
 			grpc:             newGRPCSettings(rt),
 			compression:      r.newCompressionPolicy(rt),
+			maxDecompressed:  maxDecompressedBytes(rt),
 		})
 	}
 	r.specs = specs
@@ -473,6 +477,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if rt == nil {
 		http.Error(w, "no backend route configured for this request", http.StatusNotFound)
 		return
+	}
+
+	// Inflated first, so validation, transforms, and the backend all see
+	// the plain body; a body that can't be inflated goes no further.
+	if rt.maxDecompressed > 0 && !websocket.IsUpgrade(req) {
+		var ok bool
+		if req, ok = r.decompressRequest(rt, w, req); !ok {
+			return
+		}
 	}
 
 	// Before anything that costs more or has effects (see validation.go):
