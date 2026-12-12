@@ -211,6 +211,11 @@ func (cw *Writer) WriteHeader(code int) {
 		return
 	}
 	mt := mediaType(h.Get("Content-Type"))
+	if grpcType(mt) {
+		// Even under an allowlist as broad as application/*.
+		cw.passthrough(code, SkipType)
+		return
+	}
 	if streamingType(mt) {
 		cw.passthrough(code, SkipStreaming)
 		return
