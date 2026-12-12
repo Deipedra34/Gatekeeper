@@ -242,3 +242,65 @@ func TestCompression_EncodedBackendResponsesAreNotCached(t *testing.T) {
 	}
 	assert.Equal(t, int32(2), b.calls.Load(), "an encoded response is never stored")
 }
+
+func TestCompression_HappensAfterResponseTransforms(t *testing.T) {
+	b := newCompBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = io.WriteString(w, jsonPayload)
+	})
+	rt := compRoute(b.srv.URL)
+	rt.Transform.Response = config.ResponseTransform{
+		SetHeaders: map[string]string{"Content-Type": "application/json"},
+		AddHeaders: map[string]string{"X-Transformed": "yes"},
+	}
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, rt)
+
+	rec := compGet(router, "/items", "gzip")
+	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"), "compressed by the transformed Content-Type")
+	assert.Equal(t, "yes", rec.Header().Get("X-Transformed"))
+	assert.Equal(t, jsonPayload, decode(t, rec))
+}
+
+func TestCompression_RetriedAttemptsNeverReachTheClient(t *testing.T) {
+	b := newCompBackend(t, nil)
+	b.failFirst = 2
+	router := newCompRouter(t, fastRetryProxyConfig(3), nil, nil, compRoute(b.srv.URL))
+
+	rec := compGet(router, "/items", "gzip")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, jsonPayload, decode(t, rec), "only the final attempt is compressed")
+	assert.Equal(t, int32(3), b.calls.Load())
+}
+
+func TestCompression_FaultInjection(t *testing.T) {
+	b := newCompBackend(t, nil)
+
+	abort := compRoute(b.srv.URL)
+	abort.FaultInjection = &config.RouteFaultConfig{Enabled: true, Abort: &config.FaultAbort{Percentage: 100, Status: http.StatusServiceUnavailable}}
+	router := faultRouter(t, []config.Route{abort}, noRetryProxyConfig(), nil, nil)
+	rec := compGet(router, "/items", "gzip")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "a short abort body isn't worth compressing")
+	assert.Zero(t, b.calls.Load())
+
+	reset := compRoute(b.srv.URL)
+	reset.FaultInjection = &config.RouteFaultConfig{Enabled: true, ConnectionReset: &config.FaultReset{Percentage: 100}}
+	router = faultRouter(t, []config.Route{reset}, noRetryProxyConfig(), nil, nil)
+	require.Error(t, resetFrom(t, router, "/items"), "the reset still reaches the client through the compressor")
+}
+
+func TestCompression_TrafficSplitVariantsAreCompressed(t *testing.T) {
+	stable, canary := newVariantBackend(t, "stable"), newVariantBackend(t, "canary")
+	rt := splitRoute(stable, canary, 50)
+	rt.Compression = compRoute("").Compression
+	rt.Compression.MinSizeBytes = 0
+	router := newSplitRouter(t, 0, rt)
+
+	for _, variant := range []string{"stable", "canary"} {
+		ip := clientOn(t, router, variant)
+		rec := from(router, ip, "/api", http.Header{"Accept-Encoding": {"gzip"}})
+		assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+		assert.Equal(t, variant, decode(t, rec))
+	}
+}
