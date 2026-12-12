@@ -316,6 +316,11 @@ type Route struct {
 	// GRPC makes the route a gRPC route (see RouteGRPC). Nil, or
 	// enabled: false, proxies the route as before.
 	GRPC *RouteGRPC `yaml:"grpc,omitempty"`
+
+	// Compression compresses responses and, optionally, inflates gzip
+	// request bodies (see RouteCompression). Nil (the default) changes
+	// nothing and costs nothing.
+	Compression *RouteCompression `yaml:"compression,omitempty"`
 }
 
 // DefaultWSIdleTimeout is the WebSocket idle timeout applied to a route
@@ -535,6 +540,7 @@ func (c *Config) applyDefaults() {
 	c.FaultInjection.applyDefaults()
 	c.applyValidationDefaults()
 	c.applyGRPCDefaults()
+	c.applyCompressionDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
@@ -714,6 +720,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validateValidation(); err != nil {
+		return err
+	}
+	if err := c.validateCompression(); err != nil {
 		return err
 	}
 
