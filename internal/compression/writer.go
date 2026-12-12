@@ -3,6 +3,7 @@ package compression
 import (
 	"io"
 	"net/http"
+	"strconv"
 
 	"gatekeeper/internal/config"
 )
@@ -13,6 +14,7 @@ import (
 type Policy struct {
 	algorithms []string
 	levels     map[string]int
+	minSize    int64
 }
 
 // NewPolicy compiles a route's compression section, which must already
@@ -24,6 +26,7 @@ func NewPolicy(cfg config.RouteCompression) *Policy {
 			config.CompressionGzip:   cfg.Level.GzipLevel(),
 			config.CompressionBrotli: cfg.Level.BrotliLevel(),
 		},
+		minSize: int64(cfg.MinSizeBytes),
 	}
 }
 
@@ -45,6 +48,9 @@ const (
 	// SkipClientNoSupport: the client accepts none of the route's
 	// algorithms (or sent no Accept-Encoding).
 	SkipClientNoSupport = "client_no_support"
+	// SkipTooSmall: the body is smaller than min_size_bytes, where
+	// compression saves too little to be worth it.
+	SkipTooSmall = "too_small"
 )
 
 // Writer states.
@@ -90,7 +96,25 @@ func (cw *Writer) WriteHeader(code int) {
 		cw.passthrough(code, SkipClientNoSupport)
 		return
 	}
+	if n, known := contentLength(cw.w.Header()); known && n < cw.policy.minSize {
+		cw.passthrough(code, SkipTooSmall)
+		return
+	}
 	cw.startCompressing(code)
+}
+
+// contentLength is the response's declared Content-Length; known is
+// false when it has none (or an invalid one).
+func contentLength(h http.Header) (n int64, known bool) {
+	v := h.Get("Content-Length")
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // passthrough sends the response as the backend wrote it.
