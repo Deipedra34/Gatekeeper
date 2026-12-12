@@ -1,0 +1,157 @@
+package compression
+
+import (
+	"io"
+	"net/http"
+
+	"gatekeeper/internal/config"
+)
+
+// Policy is a route's compression section, compiled: which algorithms it
+// may use and at which levels. It's built once per config and shared by
+// every request on the route.
+type Policy struct {
+	algorithms []string
+	levels     map[string]int
+}
+
+// NewPolicy compiles a route's compression section, which must already
+// have been validated.
+func NewPolicy(cfg config.RouteCompression) *Policy {
+	return &Policy{
+		algorithms: append([]string(nil), cfg.Algorithms...),
+		levels: map[string]int{
+			config.CompressionGzip:   cfg.Level.GzipLevel(),
+			config.CompressionBrotli: cfg.Level.BrotliLevel(),
+		},
+	}
+}
+
+// Result is what became of one response.
+type Result struct {
+	// Encoding is the content coding the response was compressed with;
+	// "" when it went out uncompressed.
+	Encoding string
+	// SkipReason says why a response wasn't compressed (one of the Skip*
+	// constants); "" when it was.
+	SkipReason string
+}
+
+// Compressed reports whether the response was compressed.
+func (r Result) Compressed() bool { return r.Encoding != "" }
+
+// Reasons a response is left uncompressed.
+const (
+	// SkipClientNoSupport: the client accepts none of the route's
+	// algorithms (or sent no Accept-Encoding).
+	SkipClientNoSupport = "client_no_support"
+)
+
+// Writer states.
+const (
+	statePending     = iota // nothing decided: the headers haven't been written
+	statePassthrough        // the response goes out as the backend sent it
+	stateCompressing        // the body is compressed on its way out
+)
+
+// Writer is an http.ResponseWriter that compresses the response on its
+// way to the client, if the policy and the client allow it. The decision
+// is made once, when the response headers are written. Close must be
+// called once the handler is done, to finish the compressed stream.
+type Writer struct {
+	w        http.ResponseWriter
+	policy   *Policy
+	encoding string // negotiated for this request; "" for none
+
+	state  int
+	enc    Encoder
+	result Result
+}
+
+// NewWriter wraps w for a response to req.
+func (p *Policy) NewWriter(w http.ResponseWriter, req *http.Request) *Writer {
+	return &Writer{
+		w:        w,
+		policy:   p,
+		encoding: Negotiate(p.algorithms, ParseAcceptEncoding(req.Header.Values("Accept-Encoding"))),
+	}
+}
+
+// Header returns the response headers, shared with the wrapped writer.
+func (cw *Writer) Header() http.Header { return cw.w.Header() }
+
+// WriteHeader decides whether to compress the response, adjusts its
+// headers to match, and writes them.
+func (cw *Writer) WriteHeader(code int) {
+	if cw.state != statePending {
+		return
+	}
+	if cw.encoding == "" {
+		cw.passthrough(code, SkipClientNoSupport)
+		return
+	}
+	cw.startCompressing(code)
+}
+
+// passthrough sends the response as the backend wrote it.
+func (cw *Writer) passthrough(code int, reason string) {
+	cw.state = statePassthrough
+	cw.result.SkipReason = reason
+	cw.w.WriteHeader(code)
+}
+
+// startCompressing switches the response to the negotiated encoding: the
+// body changes, so Content-Length no longer applies (the response is
+// sent chunked, or with HTTP/2 framing), and caches must key it by
+// Accept-Encoding.
+func (cw *Writer) startCompressing(code int) {
+	h := cw.w.Header()
+	h.Set("Content-Encoding", cw.encoding)
+	h.Del("Content-Length")
+	addVary(h)
+	enc, err := NewEncoder(cw.encoding, cw.policy.levels[cw.encoding], cw.w)
+	if err != nil {
+		h.Del("Content-Encoding")
+		cw.passthrough(code, SkipClientNoSupport)
+		return
+	}
+	cw.state = stateCompressing
+	cw.enc = enc
+	cw.result.Encoding = cw.encoding
+	cw.w.WriteHeader(code)
+}
+
+// Write writes body bytes, compressing them if the response is
+// compressed.
+func (cw *Writer) Write(b []byte) (int, error) {
+	if cw.state == statePending {
+		cw.WriteHeader(http.StatusOK)
+	}
+	if cw.state == stateCompressing {
+		return cw.enc.Write(b)
+	}
+	return cw.w.Write(b)
+}
+
+// Close finishes the response: the end of the compressed stream is
+// written, and the encoder goes back to its pool. It doesn't close the
+// wrapped writer.
+func (cw *Writer) Close() error {
+	if cw.state != stateCompressing {
+		return nil
+	}
+	err := cw.enc.Close()
+	Release(cw.encoding, cw.policy.levels[cw.encoding], cw.enc)
+	cw.enc = nil
+	cw.state = statePassthrough
+	return err
+}
+
+// Result is what became of the response; complete once Close has run.
+func (cw *Writer) Result() Result { return cw.result }
+
+// Unwrap lets http.ResponseController reach the wrapped writer, for
+// deadlines and the like.
+func (cw *Writer) Unwrap() http.ResponseWriter { return cw.w }
+
+var _ io.WriteCloser = (*Writer)(nil)
