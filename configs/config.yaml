@@ -430,6 +430,40 @@ cors:
 #       enabled: true
 #       type: grpc                   # http (default) or grpc
 #       grpc_service: ""             # "" asks about the whole server
+#
+# A route can compress its responses (see README.md's "Response
+# compression"): the gateway asks the backend for an uncompressed body,
+# picks gzip or br from the client's Accept-Encoding, and sets
+# Content-Encoding and Vary: Accept-Encoding. Routes without a compression
+# section, or with enabled: false, are proxied exactly as before.
+# Responses already encoded, under min_size_bytes, of a type outside
+# content_types, marked Cache-Control: no-transform, partial (206), or
+# streamed (Server-Sent Events, a body flushed early) go out as they are,
+# and so do HEAD, 204 and 304 answers, WebSockets, gRPC, health checks
+# and /metrics. The response cache always stores the uncompressed body.
+# Compressing responses that mix secrets with attacker-controlled input
+# exposes them to BREACH: leave it off for those, or skip them below.
+#   compression:
+#     enabled: false                   # default: off
+#     algorithms: [br, gzip]           # preference order (default)
+#     min_size_bytes: 1024             # default; smaller bodies aren't worth it
+#     level: {gzip: 6, br: 4}          # defaults; gzip 1-9, br 0-11
+#     content_types:                   # default list; type/* and */*+suffix work
+#       - application/json
+#       - application/*+json
+#       - application/javascript
+#       - application/xml
+#       - application/*+xml
+#       - text/*
+#       - image/svg+xml
+#     skip_when_authenticated: false   # don't compress responses to requests
+#                                      # with credentials (BREACH)
+#     skip_paths: [/account]           # never compressed: /account and below
+#     decompress_requests: false       # inflate gzip request bodies before
+#                                      # validation and forwarding (default off:
+#                                      # bodies are forwarded as sent); other
+#                                      # encodings get 415, corrupt gzip 400
+#     max_decompressed_bytes: 10485760 # default 10 MiB; larger is 413
 routes:
   - path_prefix: "/ws"
     target: "http://localhost:9000"
