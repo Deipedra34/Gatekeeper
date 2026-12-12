@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"gatekeeper/internal/config"
 )
@@ -56,6 +57,17 @@ const (
 	// SkipType: the content type isn't on the allowlist, is missing, or
 	// is already compressed (images, audio, video, archives, fonts).
 	SkipType = "type"
+	// SkipAlreadyEncoded: the backend already set a Content-Encoding.
+	SkipAlreadyEncoded = "already_encoded"
+	// SkipNoTransform: the backend sent Cache-Control: no-transform,
+	// which forbids intermediaries from changing the body's encoding.
+	SkipNoTransform = "no_transform"
+	// SkipRange: a 206 Partial Content response (or one with a
+	// Content-Range), whose byte ranges refer to the uncompressed body.
+	SkipRange = "range"
+	// SkipNoBody: a response without a body to compress: a HEAD
+	// request's, 204 No Content, 304 Not Modified, or 101.
+	SkipNoBody = "no_body"
 )
 
 // Writer states.
@@ -77,6 +89,7 @@ type Writer struct {
 	w        http.ResponseWriter
 	policy   *Policy
 	encoding string // negotiated for this request; "" for none
+	head     bool   // a HEAD request: headers only
 
 	state  int
 	enc    Encoder
@@ -93,6 +106,7 @@ func (p *Policy) NewWriter(w http.ResponseWriter, req *http.Request) *Writer {
 		w:        w,
 		policy:   p,
 		encoding: Negotiate(p.algorithms, ParseAcceptEncoding(req.Header.Values("Accept-Encoding"))),
+		head:     req.Method == http.MethodHead,
 	}
 }
 
@@ -105,10 +119,38 @@ func (cw *Writer) WriteHeader(code int) {
 	if cw.state != statePending {
 		return
 	}
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		// An informational response (103 Early Hints): sent on, and the
+		// decision waits for the final one.
+		cw.w.WriteHeader(code)
+		return
+	}
 	h := cw.w.Header()
+	if ce := strings.TrimSpace(h.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, codingIdentity) {
+		cw.passthrough(code, SkipAlreadyEncoded)
+		return
+	}
+	if code == http.StatusNotModified && cw.encoding != "" {
+		// The client may be revalidating a compressed copy, whose ETag it
+		// got weakened: keep the 304's validator and Vary consistent.
+		addVary(h)
+		weakenETag(h)
+	}
+	if cw.head || code == http.StatusNoContent || code == http.StatusNotModified || code == http.StatusSwitchingProtocols {
+		cw.passthrough(code, SkipNoBody)
+		return
+	}
 	mt := mediaType(h.Get("Content-Type"))
 	if mt == "" || alreadyCompressed(mt) || !cw.policy.types.allows(mt) {
 		cw.passthrough(code, SkipType)
+		return
+	}
+	if hasNoTransform(h) {
+		cw.passthrough(code, SkipNoTransform)
+		return
+	}
+	if code == http.StatusPartialContent || h.Get("Content-Range") != "" {
+		cw.passthrough(code, SkipRange)
 		return
 	}
 	// From here on, whether the response is compressed depends on the
@@ -129,6 +171,18 @@ func (cw *Writer) WriteHeader(code int) {
 		return
 	}
 	cw.startCompressing(code)
+}
+
+// hasNoTransform reports whether Cache-Control carries no-transform.
+func hasNoTransform(h http.Header) bool {
+	for _, v := range h.Values("Cache-Control") {
+		for _, directive := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-transform") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // contentLength is the response's declared Content-Length; known is
