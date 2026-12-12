@@ -545,6 +545,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if cw != nil {
 		_ = cw.Close()
+		r.recordCompression(req, cw.Result())
 	}
 }
 

@@ -138,6 +138,15 @@ const (
 	AttrValidationReason    = attribute.Key("gatekeeper.validation.reason")
 	AttrValidationOperation = attribute.Key("gatekeeper.validation.operation")
 
+	// Response compression, set on the server span of requests to a
+	// route with compression enabled: whether the gateway compressed the
+	// response, the content coding it went out with ("gzip", "br", or
+	// "identity"), and, when it wasn't compressed, why not (one of the
+	// gatekeeper_compression_skipped_total reasons).
+	AttrResponseCompressed = attribute.Key("http.response.compressed")
+	AttrResponseEncoding   = attribute.Key("http.response.encoding")
+	AttrCompressionSkip    = attribute.Key("gatekeeper.compression.skip_reason")
+
 	// RPC semantic conventions, set on gRPC calls' server and
 	// backend.attempt spans: rpc.system is always "grpc".
 	AttrRPCSystem         = attribute.Key("rpc.system")

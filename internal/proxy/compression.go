@@ -4,10 +4,14 @@ import (
 	"net/http"
 	"slices"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gatekeeper/internal/compression"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/grpcwire"
+	"gatekeeper/internal/tracing"
 	"gatekeeper/internal/websocket"
 )
 
@@ -91,4 +95,21 @@ func identityFromBackend(rt *route, req *http.Request) *http.Request {
 func encodedResponse(h http.Header) bool {
 	ce := h.Get("Content-Encoding")
 	return ce != "" && ce != "identity"
+}
+
+// recordCompression reports what became of a response on a compressing
+// route, on the request's server span.
+func (r *Router) recordCompression(req *http.Request, res compression.Result) {
+	encoding := res.Encoding
+	if encoding == "" {
+		encoding = "identity"
+	}
+	attrs := []attribute.KeyValue{
+		tracing.AttrResponseCompressed.Bool(res.Compressed()),
+		tracing.AttrResponseEncoding.String(encoding),
+	}
+	if res.SkipReason != "" {
+		attrs = append(attrs, tracing.AttrCompressionSkip.String(res.SkipReason))
+	}
+	trace.SpanFromContext(req.Context()).SetAttributes(attrs...)
 }
