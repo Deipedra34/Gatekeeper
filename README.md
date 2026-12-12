@@ -2436,6 +2436,168 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9090/admin/v1/v
 
 Counts are per instance. The metrics above are the place to see them across a fleet.
 
+## Response compression
+
+A route can compress its responses with gzip or brotli (`br`). The gateway picks the encoding from the client's `Accept-Encoding`, compresses the body as it streams through, and sets `Content-Encoding` and `Vary: Accept-Encoding`. It's off by default. A route without a `compression` section, or with `enabled: false`, is proxied exactly as before, at the cost of one nil check per request. See [ADR 15](docs/adr/0015-response-compression.md) for where it runs, how it works with the cache, and why these algorithms and levels.
+
+### Configuration
+
+The smallest useful config compresses JSON, XML, JavaScript, text, and SVG of 1 KiB or more, preferring br:
+
+```yaml
+routes:
+  - path_prefix: "/api/users"
+    target: "http://localhost:9001"
+    compression:
+      enabled: true
+```
+
+Every setting, with its default:
+
+```yaml
+    compression:
+      enabled: false                    # default: off
+      algorithms: [br, gzip]            # the route's preference, for clients that weigh both the same
+      min_size_bytes: 1024              # smaller bodies go out as they are (at most 1 MiB)
+      level:
+        gzip: 6                         # 1 (fastest) to 9 (smallest)
+        br: 4                           # 0 to 11; don't use 10-11 per request, see the benchmark
+      content_types:                    # exact types, type/* and type/*+suffix patterns
+        - application/json
+        - application/*+json
+        - application/javascript
+        - application/xml
+        - application/*+xml
+        - text/*
+        - image/svg+xml
+      skip_when_authenticated: false    # see BREACH below
+      skip_paths: []                    # path prefixes never compressed, e.g. [/account]
+      decompress_requests: false        # inflate gzip request bodies, see below
+      max_decompressed_bytes: 10485760  # 10 MiB cap on an inflated request body
+```
+
+A gzip-only route at a faster level, for clients that don't send `br` anyway:
+
+```yaml
+    compression:
+      enabled: true
+      algorithms: [gzip]
+      level: {gzip: 1}
+      min_size_bytes: 4096
+```
+
+Config refuses an unknown or repeated algorithm, a level out of range, a content type that isn't a lower-case media type or pattern, a `skip_paths` entry without a leading `/`, `min_size_bytes` over 1 MiB, `max_decompressed_bytes` over 1 GiB, and compression on a gRPC route. A reload that fails these checks keeps the config in force.
+
+### Negotiation and headers
+
+- **`Accept-Encoding`** is read with its q-values. The client's weights decide first; among algorithms it weighs the same, the route's `algorithms` order does. `*` stands for any coding not listed, `x-gzip` counts as `gzip`, and `gzip;q=0` refuses gzip. A request without `Accept-Encoding` isn't compressed. Neither is one that weighs `identity` above every allowed algorithm (`gzip;q=0.5, identity`). A client that sends `identity;q=0` and accepts none of the algorithms still gets the uncompressed body, which RFC 9110 allows instead of a 406.
+- **`Content-Encoding`** is set to the chosen algorithm, and **`Content-Length`** is removed: the response is sent chunked (or with HTTP/2 framing).
+- **`Vary: Accept-Encoding`** is added to any `Vary` the backend set, never replacing it. It goes on every response whose encoding depends on the client: compressed ones, and compressible ones left uncompressed because of the client's `Accept-Encoding` or the body's size. Shared caches then don't hand a client an encoding it didn't ask for.
+- **`ETag`**: a strong ETag on a compressed response becomes weak (`"v1"` becomes `W/"v1"`), since the bytes differ from the uncompressed representation. `If-None-Match` uses the weak comparison, so revalidation still gets a 304 from a backend that follows RFC 9110.
+- **304 Not Modified** is never given a body or a `Content-Encoding`. When the request negotiated an encoding, it gets the same `Vary` and weak `ETag` the 200 would have had.
+- **HEAD** responses are passed through as the backend sent them.
+
+### When a response isn't compressed
+
+Each case has a skip reason, used in the metrics and on the request's span:
+
+| The response | Reason |
+|---|---|
+| The client accepts none of the route's algorithms, or sent no `Accept-Encoding` | `client_no_support` |
+| Its `Content-Length` is under `min_size_bytes`, or a body of unknown length ended before reaching it | `too_small` |
+| Its type isn't in `content_types`, is already compressed (images other than SVG, audio, video, fonts, archives, PDF), or is gRPC | `type` |
+| The backend already set a `Content-Encoding` | `already_encoded` |
+| It has `Cache-Control: no-transform` | `no_transform` |
+| It's a 206 Partial Content, or has a `Content-Range` | `range` |
+| It's a stream: Server-Sent Events (`text/event-stream`), `multipart/x-mixed-replace`, or a body the backend flushed before reaching `min_size_bytes` | `streaming` |
+| It has no body: an answer to HEAD, a 204, a 304, or a 101 | `no_body` |
+| Its path is under `skip_paths`, or `skip_when_authenticated` is on and the request has credentials | `policy` |
+
+WebSocket upgrades, gRPC calls, the [admin API](#admin-api), the metrics endpoint, and the health check paths (`/healthz`, `/health`, `/livez`, `/readyz`, `/_dashboard`) are never compressed and aren't counted.
+
+When the length is unknown, the body is held in memory until it reaches `min_size_bytes` (at most 1 MiB by config), then compressed from there. A stream keeps working through a compressed response: each flush from the backend flushes the encoder, so every event reaches the client as soon as it's sent. `http.Flusher` and `http.ResponseController` both work on the wrapped writer.
+
+### BREACH
+
+Compressing a response that contains both a secret (a CSRF token, a session ID, personal data) and input an attacker controls (a reflected query parameter, a search term) lets the attacker learn the secret from changes in the compressed size. This is the [BREACH](https://www.breachattack.com/) attack, and TLS doesn't prevent it. The gateway can't tell which responses mix the two, so:
+
+- compression is **off unless a route turns it on**;
+- `skip_paths` exempts the parts of a route that render secrets next to user input (`skip_paths: [/account, /settings]`). It matches whole path segments, so `/account` covers `/account/keys` but not `/accounts`;
+- `skip_when_authenticated: true` leaves every response to a request with credentials (an `Authorization` header, the API key header, a cookie, or a client certificate) uncompressed. That suits routes whose authenticated responses are personal and whose public ones are large.
+
+Turn compression on where responses are public or don't reflect input next to secrets: catalogs, reports, list endpoints, static JSON.
+
+### Caching
+
+On a compressing route the gateway asks the backend for `Accept-Encoding: identity`, and the response cache stores that uncompressed body. Each client is compressed from it in its own encoding, on a hit as on a miss, so one entry serves gzip, br, and identity clients alike, and a reload that changes the level takes effect at once. A backend that compresses anyway is passed through to that client, and its response isn't cached. The cost is compressing on every hit: about 0.1 ms for a 32 KB body with gzip 6, against the backend round trip the hit saves. [ADR 15](docs/adr/0015-response-compression.md) explains why the cache isn't keyed by encoding.
+
+### Compressed request bodies
+
+With `decompress_requests: true`, a request with `Content-Encoding: gzip` (or `x-gzip`) is inflated once the route is known, before [OpenAPI validation](#openapi-request-validation), so the validator and the backend see the plain body with a correct `Content-Length` and no `Content-Encoding`. Retries replay the inflated body.
+
+| The request body | Answer |
+|---|---|
+| Inflates to more than `max_decompressed_bytes` (a zip bomb stops at the cap), or is larger than that compressed | 413 |
+| Isn't valid gzip, or is empty | 400 |
+| Has a `Content-Encoding` other than gzip (`br`, `deflate`, or more than one coding) | 415, with `Accept-Encoding: gzip` |
+
+Without `decompress_requests`, request bodies are forwarded exactly as sent, encoded or not.
+
+### How it fits with the rest of the pipeline
+
+Compression wraps the response inside the router, after the route is matched, the traffic split variant is picked, and fault injection is decided, and around the response transform and the cache.
+
+- **Transforms** run first: a response `set_headers` that fixes `Content-Type` decides whether the response is compressed, and headers it adds are sent with the compressed body.
+- **Retries** never leak into the response: only the final attempt's response is written, and so compressed. A response cut off by a connection reset, real or injected, is dropped along with the compressor's state.
+- **Load balancing and traffic splitting**: every backend and variant of the route is compressed the same way.
+- **Fault injection**: an injected abort is answered like any other response (its short body is usually `too_small`). An injected delay delays it.
+- **Auth, rate limiting, and access control** run before the router. Their refusals are small and never compressed.
+- **OpenAPI validation** sees an inflated request body when `decompress_requests` is on.
+- **WebSocket and gRPC** traffic is never touched, and config refuses compression on a gRPC route.
+- **Reloads** (`SIGHUP` or `POST /admin/v1/reload`) apply new compression settings to new requests. Requests in flight finish with the settings they started with.
+
+### Trying it out
+
+With compression on for `/api/users` (and enough users in the response to pass 1 KiB):
+
+```bash
+# br, decoded by curl; -i shows Content-Encoding: br and Vary: Accept-Encoding
+curl -H 'Accept-Encoding: br' --compressed -i http://localhost:8080/api/users
+
+# gzip, decoded by curl
+curl -H 'Accept-Encoding: gzip' --compressed -i http://localhost:8080/api/users
+
+# Bytes on the wire, compressed and not
+curl -s -H 'Accept-Encoding: gzip' -o /dev/null -w '%{size_download}\n' http://localhost:8080/api/users
+curl -s -o /dev/null -w '%{size_download}\n' http://localhost:8080/api/users
+
+# The client's weights decide: gzip here, though the route prefers br
+curl -s -H 'Accept-Encoding: br;q=0.5, gzip' -o /dev/null -D - http://localhost:8080/api/users | grep -i content-encoding
+
+# Send a gzip body to a route with decompress_requests
+echo '{"name":"Ada"}' | gzip | curl -i -X POST -H 'Content-Type: application/json' \
+  -H 'Content-Encoding: gzip' --data-binary @- http://localhost:8080/api/users
+```
+
+### Logs, metrics, and tracing
+
+The request's log line ends with `encoding=gzip` or `encoding=br` when the response was compressed:
+
+```
+GET /api/users 200 1.8ms 127.0.0.1:55963 encoding=br
+```
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gatekeeper_compression_responses_total` | `route`, `algorithm` | Responses compressed |
+| `gatekeeper_compression_skipped_total` | `route`, `reason` | Responses on compressing routes sent uncompressed, by the reasons above |
+| `gatekeeper_compression_bytes_in_total` | `route`, `algorithm` | Body bytes before compression |
+| `gatekeeper_compression_bytes_out_total` | `route`, `algorithm` | Body bytes after compression |
+| `gatekeeper_compression_ratio` | `route`, `algorithm` | Compressed size over original size, per response (histogram) |
+| `gatekeeper_compression_duration_seconds` | `route`, `algorithm` | Time spent compressing a response, flushes included (histogram) |
+
+`reason` is one of the nine above, so labels stay bounded. With [tracing](#distributed-tracing) on, the server span of every request on a compressing route carries `http.response.compressed` (true or false), `http.response.encoding` (`gzip`, `br`, or `identity`), and `gatekeeper.compression.skip_reason` when it wasn't compressed. The [Grafana dashboard](#grafana-dashboard) has a **Response compression** row: compressed responses per second, skips by reason, bytes in and out, the ratio, and compression latency.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
