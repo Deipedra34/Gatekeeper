@@ -68,3 +68,27 @@ func (r *Router) decompressRequest(rt *route, w http.ResponseWriter, req *http.R
 	http.Error(w, err.Error(), status)
 	return nil, false
 }
+
+// identityFromBackend asks the backend for an uncompressed response on a
+// route that compresses responses itself: the gateway, not the backend,
+// then decides each client's encoding, and what the response cache
+// stores is always the uncompressed body, valid for every client
+// whatever its Accept-Encoding (see docs/adr for the trade-off). The
+// client's own Accept-Encoding stays with the client.
+func identityFromBackend(rt *route, req *http.Request) *http.Request {
+	if rt.compression == nil || req.Header.Get("Accept-Encoding") == "identity" {
+		return req
+	}
+	out := req.Clone(req.Context())
+	out.Header.Set("Accept-Encoding", "identity")
+	return out
+}
+
+// encodedResponse reports whether a backend response carries a content
+// coding. On a compressing route, the cache never stores one: the backend
+// ignored the request for identity, and replaying its encoding to clients
+// that may not accept it would break them.
+func encodedResponse(h http.Header) bool {
+	ce := h.Get("Content-Encoding")
+	return ce != "" && ce != "identity"
+}

@@ -527,6 +527,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serveWebSocket(w, req, rt, vars)
 		return
 	}
+	req = identityFromBackend(rt, req)
 
 	if r.cacheableRequest(rt, req) {
 		r.serveWithCache(w, req, rt, rt.reqTransform.CacheVary(req, vars))
@@ -614,7 +615,8 @@ func (r *Router) serveWithCache(w http.ResponseWriter, req *http.Request, rt *ro
 		return // nothing to store or send: the router resets the connection
 	}
 
-	if rec.statusCode == http.StatusOK && cache.Storable(rec.Header()) {
+	if rec.statusCode == http.StatusOK && cache.Storable(rec.Header()) &&
+		(rt.compression == nil || !encodedResponse(rec.Header())) {
 		fresh := &cache.Entry{
 			StatusCode: rec.statusCode,
 			Header:     rec.Header().Clone(),
