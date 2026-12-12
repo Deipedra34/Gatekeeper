@@ -2461,7 +2461,7 @@ Every setting, with its default:
       min_size_bytes: 1024              # smaller bodies go out as they are (at most 1 MiB)
       level:
         gzip: 6                         # 1 (fastest) to 9 (smallest)
-        br: 4                           # 0 to 11; don't use 10-11 per request, see the benchmark
+        br: 4                           # 0 to 11; 11 is far too slow per request, see the benchmarks
       content_types:                    # exact types, type/* and type/*+suffix patterns
         - application/json
         - application/*+json
@@ -3302,6 +3302,40 @@ BenchmarkIntrospectionAuth_CachedToken-32         9460 ns/op     8986 B/op     6
 ```
 
 Once a token is cached, authenticating a request with it costs about 3µs for the lookup (hashing the token, reading the store, decoding the cached answer) and under 10µs for the whole decision, with no call to the authorization server. With Redis as the store, add one round trip. An uncached token costs one call to the endpoint, however many requests carry it at once.
+
+### Response compression
+
+[`internal/compression/bench_test.go`](internal/compression/bench_test.go) compresses typical API JSON (orders with ids, names, e-mail addresses, amounts, tags, addresses, and timestamps) of 1.2 KB (just past the default `min_size_bytes`), 32 KB, and 258 KB, with each algorithm at the levels worth considering, using pooled encoders as the gateway does. `ratio` is compressed size over original size, so lower is better. From a local run (Windows, 13th Gen Intel Core i9-13900KF):
+
+```bash
+go test ./internal/compression -run '^$' -bench Encode -benchmem
+```
+
+```
+BenchmarkEncode/1.2KB/gzip-1-32              6097 ns/op    199.60 MB/s   0.3895 ratio
+BenchmarkEncode/1.2KB/gzip-6-32              8388 ns/op    145.09 MB/s   0.3747 ratio
+BenchmarkEncode/1.2KB/gzip-9-32             50358 ns/op     24.17 MB/s   0.3747 ratio
+BenchmarkEncode/1.2KB/br-0-32               13061 ns/op     93.18 MB/s   0.4412 ratio
+BenchmarkEncode/1.2KB/br-4-32               35345 ns/op     34.43 MB/s   0.3468 ratio
+BenchmarkEncode/1.2KB/br-6-32               36619 ns/op     33.23 MB/s   0.3279 ratio
+BenchmarkEncode/1.2KB/br-11-32            1877197 ns/op      0.65 MB/s   0.3048 ratio
+BenchmarkEncode/32KB/gzip-1-32              48082 ns/op    672.27 MB/s   0.1780 ratio
+BenchmarkEncode/32KB/gzip-6-32             124319 ns/op    260.01 MB/s   0.1497 ratio
+BenchmarkEncode/32KB/gzip-9-32             632982 ns/op     51.07 MB/s   0.1420 ratio
+BenchmarkEncode/32KB/br-0-32                89591 ns/op    360.80 MB/s   0.2173 ratio
+BenchmarkEncode/32KB/br-4-32               345584 ns/op     93.53 MB/s   0.1418 ratio
+BenchmarkEncode/32KB/br-6-32               486618 ns/op     66.43 MB/s   0.1251 ratio
+BenchmarkEncode/32KB/br-11-32            39421758 ns/op      0.82 MB/s   0.1054 ratio
+BenchmarkEncode/258KB/gzip-1-32            519248 ns/op    497.49 MB/s   0.1634 ratio
+BenchmarkEncode/258KB/gzip-6-32           1028947 ns/op    251.05 MB/s   0.1351 ratio
+BenchmarkEncode/258KB/gzip-9-32           5398178 ns/op     47.85 MB/s   0.1180 ratio
+BenchmarkEncode/258KB/br-0-32              460838 ns/op    560.54 MB/s   0.1910 ratio
+BenchmarkEncode/258KB/br-4-32             2233102 ns/op    115.68 MB/s   0.1288 ratio
+BenchmarkEncode/258KB/br-6-32             3764344 ns/op     68.62 MB/s   0.1032 ratio
+BenchmarkEncode/258KB/br-11-32          375169967 ns/op      0.69 MB/s  0.07440 ratio
+```
+
+The defaults, gzip 6 and br 4, are where the curve bends. gzip 6 shrinks a 32 KB response to 15% in about 0.12 ms. Level 9 takes five times as long to save another point or two. On 32 KB, br 4 matches gzip 9's size in about half its time, and br 6 is another 1-3 points smaller for up to 70% more CPU. br 11 is a hundred times slower (39 ms for 32 KB, 375 ms for 258 KB). That suits precompressed static files, not a response compressed on every request, so keep `level.br` well below it on a gateway. Small bodies gain least: a 1.2 KB response only shrinks to 30-44%, which is why bodies under `min_size_bytes` are sent as they are. Encoders come from a pool, so compressing allocates almost nothing, except at br 11, which needs large per-response tables.
 
 ## Architecture Decisions
 
