@@ -102,19 +102,19 @@ func (cw *Writer) passthrough(code int, reason string) {
 
 // startCompressing switches the response to the negotiated encoding: the
 // body changes, so Content-Length no longer applies (the response is
-// sent chunked, or with HTTP/2 framing), and caches must key it by
-// Accept-Encoding.
+// sent chunked, or with HTTP/2 framing), a strong ETag no longer
+// describes its bytes, and caches must key it by Accept-Encoding.
 func (cw *Writer) startCompressing(code int) {
+	enc, err := NewEncoder(cw.encoding, cw.policy.levels[cw.encoding], cw.w)
+	if err != nil {
+		cw.passthrough(code, SkipClientNoSupport)
+		return
+	}
 	h := cw.w.Header()
 	h.Set("Content-Encoding", cw.encoding)
 	h.Del("Content-Length")
 	addVary(h)
-	enc, err := NewEncoder(cw.encoding, cw.policy.levels[cw.encoding], cw.w)
-	if err != nil {
-		h.Del("Content-Encoding")
-		cw.passthrough(code, SkipClientNoSupport)
-		return
-	}
+	weakenETag(h)
 	cw.state = stateCompressing
 	cw.enc = enc
 	cw.result.Encoding = cw.encoding
