@@ -429,3 +429,86 @@ func TestCompression_RoutesWithoutItRecordNothing(t *testing.T) {
 	assert.Zero(t, testutil.CollectAndCount(m.CompressionResponses))
 	assert.Zero(t, testutil.CollectAndCount(m.CompressionSkipped))
 }
+
+// inflatingRoute is a "/" route to target that inflates gzip request
+// bodies up to maxBytes, and doesn't compress responses.
+func inflatingRoute(target string, maxBytes int64) config.Route {
+	return config.Route{PathPrefix: "/", Target: target, Compression: &config.RouteCompression{
+		DecompressRequests:   true,
+		MaxDecompressedBytes: maxBytes,
+	}}
+}
+
+// postEncoded POSTs body with the given Content-Encoding.
+func postEncoded(router http.Handler, body []byte, encoding string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/items", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", encoding)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestCompression_RequestBodiesAreInflatedBeforeForwarding(t *testing.T) {
+	b := newCompBackend(t, nil)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, inflatingRoute(b.srv.URL, 1<<20))
+
+	rec := postEncoded(router, gzipped(t, jsonPayload), "gzip")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, int32(1), b.calls.Load())
+	assert.Equal(t, jsonPayload, b.bodies[0], "the backend gets the inflated body")
+	assert.Empty(t, b.codings[0], "and no Content-Encoding")
+}
+
+func TestCompression_RequestBodiesThatCannotBeInflatedAreRefused(t *testing.T) {
+	b := newCompBackend(t, nil)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, inflatingRoute(b.srv.URL, 1024))
+
+	rec := postEncoded(router, []byte("compressed some other way"), "br")
+	assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+	assert.Equal(t, "gzip", rec.Header().Get("Accept-Encoding"), "names the encoding it accepts")
+
+	rec = postEncoded(router, gzipped(t, jsonPayload), "gzip")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code, "inflates past max_decompressed_bytes")
+
+	bomb := gzipped(t, strings.Repeat("\x00", 64<<20))
+	assert.Less(t, len(bomb), 1<<20, "a few KiB that inflate to 64 MiB")
+	rec = postEncoded(router, bomb, "gzip")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	rec = postEncoded(router, []byte("not gzip at all"), "gzip")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	assert.Zero(t, b.calls.Load(), "nothing refused reached the backend")
+}
+
+func TestCompression_RequestBodiesPassThroughWithoutDecompressRequests(t *testing.T) {
+	b := newCompBackend(t, nil)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, compRoute(b.srv.URL))
+
+	body := gzipped(t, jsonPayload)
+	rec := postEncoded(router, body, "gzip")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, int32(1), b.calls.Load())
+	assert.Equal(t, string(body), b.bodies[0], "forwarded as sent")
+	assert.Equal(t, "gzip", b.codings[0])
+}
+
+func TestCompression_ValidationSeesTheInflatedBody(t *testing.T) {
+	b := newRecordingBackend(t)
+	rt := validated(b.srv.URL, writeOrdersSpec(t), config.RouteValidation{})
+	rt.Compression = &config.RouteCompression{DecompressRequests: true, MaxDecompressedBytes: 1 << 20}
+	router, _ := validationRouter(t, []config.Route{rt}, noRetryProxyConfig(), nil, nil)
+
+	rec := send(router, http.MethodPost, "/orders", string(gzipped(t, invalidOrder)), "X-Tenant", "acme", "Content-Encoding", "gzip")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "body", errorReason(t, rec), "the inflated body was validated, and found invalid")
+
+	rec = send(router, http.MethodPost, "/orders", string(gzipped(t, validOrder)), "X-Tenant", "acme", "Content-Encoding", "gzip")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	got := b.requests()
+	require.Len(t, got, 1)
+	assert.Equal(t, validOrder, got[0].body)
+	assert.EqualValues(t, len(validOrder), got[0].contentLength)
+	assert.Empty(t, got[0].header.Get("Content-Encoding"))
+}
