@@ -56,7 +56,9 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter 
 // (auth=inactive, auth=insufficient_scope, ...), and
 // grpc_status=<code> for a gRPC call (grpc_status=OK,
 // grpc_status=RESOURCE_EXHAUSTED, ...) — whether the backend answered it
-// or the gateway refused it. Only names and codes are logged: never a
+// or the gateway refused it — and encoding=<coding> when the gateway
+// compressed the response (encoding=gzip, encoding=br). Only names and
+// codes are logged: never a
 // message payload, and never a metadata value. A
 // proxied WebSocket connection is logged once it closes, as status 101
 // with the connection's whole lifetime as its duration; a request whose
@@ -92,6 +94,9 @@ func RequestLogger(logger *log.Logger) Middleware {
 			if a := notes.auth.Load(); a != nil {
 				line += " auth=" + *a
 			}
+			if e := notes.encoding.Load(); e != nil {
+				line += " encoding=" + *e
+			}
 			if IsGRPCCall(r.Context()) && !notes.reset.Load() {
 				code := grpcwire.FromHTTPStatus(rec.status)
 				if c := notes.grpcStatus.Load(); c != nil {
@@ -113,6 +118,7 @@ type logNotes struct {
 	fault      atomic.Pointer[string]
 	validation atomic.Pointer[string]
 	auth       atomic.Pointer[string]
+	encoding   atomic.Pointer[string]
 	grpcStatus atomic.Pointer[codes.Code]
 	reset      atomic.Bool
 }
@@ -151,6 +157,15 @@ func NoteValidation(ctx context.Context, result string) {
 func NoteAuthRefusal(ctx context.Context, reason string) {
 	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
 		n.auth.Store(&reason)
+	}
+}
+
+// NoteEncoding records the content coding the gateway compressed the
+// response with ("gzip", "br"), for the request's log line. Without
+// RequestLogger in the chain it does nothing.
+func NoteEncoding(ctx context.Context, encoding string) {
+	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
+		n.encoding.Store(&encoding)
 	}
 }
 

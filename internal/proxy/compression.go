@@ -11,6 +11,7 @@ import (
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/grpcwire"
+	"gatekeeper/internal/middleware"
 	"gatekeeper/internal/tracing"
 	"gatekeeper/internal/websocket"
 )
@@ -124,4 +125,7 @@ func (r *Router) recordCompression(rt *route, req *http.Request, res compression
 		attrs = append(attrs, tracing.AttrCompressionSkip.String(res.SkipReason))
 	}
 	trace.SpanFromContext(req.Context()).SetAttributes(attrs...)
+	if res.Compressed() {
+		middleware.NoteEncoding(req.Context(), res.Encoding)
+	}
 }
