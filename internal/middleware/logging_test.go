@@ -59,3 +59,22 @@ func TestRequestLogger_AddsTheValidationResult(t *testing.T) {
 
 	NoteValidation(httptest.NewRequest(http.MethodGet, "/", nil).Context(), "rejected") // without the logger: harmless
 }
+
+func TestRequestLogger_AddsTheResponseEncoding(t *testing.T) {
+	line := logLine(t, func(w http.ResponseWriter, r *http.Request) {
+		NoteEncoding(r.Context(), "gzip")
+	})
+	assert.True(t, strings.HasSuffix(line, " 203.0.113.7:4000 encoding=gzip"), line)
+
+	line = logLine(t, func(w http.ResponseWriter, r *http.Request) {
+		NoteVariant(r.Context(), "canary")
+		NoteValidation(r.Context(), "passed")
+		NoteEncoding(r.Context(), "br")
+	})
+	assert.True(t, strings.HasSuffix(line, " variant=canary validation=passed encoding=br"), line)
+
+	line = logLine(t, func(w http.ResponseWriter, r *http.Request) {})
+	assert.NotContains(t, line, "encoding=", "nothing when the response wasn't compressed")
+
+	NoteEncoding(httptest.NewRequest(http.MethodGet, "/", nil).Context(), "gzip") // without the logger: harmless
+}
