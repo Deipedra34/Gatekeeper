@@ -68,6 +68,10 @@ const (
 	// SkipNoBody: a response without a body to compress: a HEAD
 	// request's, 204 No Content, 304 Not Modified, or 101.
 	SkipNoBody = "no_body"
+	// SkipStreaming: a stream read as it arrives: Server-Sent Events, or
+	// a body of unknown length the backend flushed before it reached
+	// min_size_bytes. Holding it back to compress it would delay it.
+	SkipStreaming = "streaming"
 )
 
 // Writer states.
@@ -141,6 +145,10 @@ func (cw *Writer) WriteHeader(code int) {
 		return
 	}
 	mt := mediaType(h.Get("Content-Type"))
+	if streamingType(mt) {
+		cw.passthrough(code, SkipStreaming)
+		return
+	}
 	if mt == "" || alreadyCompressed(mt) || !cw.policy.types.allows(mt) {
 		cw.passthrough(code, SkipType)
 		return
@@ -273,6 +281,34 @@ func (cw *Writer) endBuffering(reason string) error {
 	return cw.writeBuffered()
 }
 
+// Flush sends everything written so far to the client, as a streaming
+// handler expects: through the encoder's own flush when the response is
+// compressed. A body still being held back (its length unknown, and
+// still under min_size_bytes) is a stream the backend wants delivered
+// now, so it goes out uncompressed, and so does the rest of it.
+func (cw *Writer) Flush() {
+	_ = cw.FlushError()
+}
+
+// FlushError is Flush, reporting whether the flush failed; it's the
+// method http.ResponseController looks for first.
+func (cw *Writer) FlushError() error {
+	if cw.state == statePending {
+		cw.WriteHeader(http.StatusOK)
+	}
+	switch cw.state {
+	case stateBuffering:
+		if err := cw.endBuffering(SkipStreaming); err != nil {
+			return err
+		}
+	case stateCompressing:
+		if err := cw.enc.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(cw.w).Flush()
+}
+
 // Close finishes the response: the end of the compressed stream is
 // written, and the encoder goes back to its pool. It doesn't close the
 // wrapped writer.
@@ -298,4 +334,7 @@ func (cw *Writer) Result() Result { return cw.result }
 // deadlines and the like.
 func (cw *Writer) Unwrap() http.ResponseWriter { return cw.w }
 
-var _ io.WriteCloser = (*Writer)(nil)
+var (
+	_ io.WriteCloser = (*Writer)(nil)
+	_ http.Flusher   = (*Writer)(nil)
+)
