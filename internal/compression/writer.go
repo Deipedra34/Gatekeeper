@@ -15,6 +15,7 @@ type Policy struct {
 	algorithms []string
 	levels     map[string]int
 	minSize    int64
+	types      typeMatcher
 }
 
 // NewPolicy compiles a route's compression section, which must already
@@ -27,6 +28,7 @@ func NewPolicy(cfg config.RouteCompression) *Policy {
 			config.CompressionBrotli: cfg.Level.BrotliLevel(),
 		},
 		minSize: int64(cfg.MinSizeBytes),
+		types:   newTypeMatcher(cfg.ContentTypes),
 	}
 }
 
@@ -51,6 +53,9 @@ const (
 	// SkipTooSmall: the body is smaller than min_size_bytes, where
 	// compression saves too little to be worth it.
 	SkipTooSmall = "too_small"
+	// SkipType: the content type isn't on the allowlist, is missing, or
+	// is already compressed (images, audio, video, archives, fonts).
+	SkipType = "type"
 )
 
 // Writer states.
@@ -100,6 +105,16 @@ func (cw *Writer) WriteHeader(code int) {
 	if cw.state != statePending {
 		return
 	}
+	h := cw.w.Header()
+	mt := mediaType(h.Get("Content-Type"))
+	if mt == "" || alreadyCompressed(mt) || !cw.policy.types.allows(mt) {
+		cw.passthrough(code, SkipType)
+		return
+	}
+	// From here on, whether the response is compressed depends on the
+	// request's Accept-Encoding, which caches must know even when this
+	// client gets it uncompressed.
+	addVary(h)
 	if cw.encoding == "" {
 		cw.passthrough(code, SkipClientNoSupport)
 		return
