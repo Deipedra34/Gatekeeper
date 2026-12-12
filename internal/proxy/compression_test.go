@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/stretchr/testify/assert"
@@ -18,6 +19,7 @@ import (
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/metrics"
+	"gatekeeper/internal/ratelimiter/store"
 )
 
 // jsonPayload is a few KiB of repetitive JSON, well over the default
@@ -189,4 +191,54 @@ func TestCompression_RoutesWithoutItAreUnchanged(t *testing.T) {
 	assert.Empty(t, rec.Header().Values("Vary"))
 
 	assert.Equal(t, []string{"gzip, br", "br"}, b.sawEncodings(), "Accept-Encoding is forwarded as the client sent it")
+}
+
+func TestCompression_CachedResponsesReachEachClientInItsOwnEncoding(t *testing.T) {
+	b := newCompBackend(t, nil)
+	rt := compRoute(b.srv.URL)
+	rt.Cache = config.RouteCache{Enabled: boolPtr(true), TTL: config.Duration{Duration: time.Minute}}
+	st := store.NewMemoryStore()
+	t.Cleanup(func() { st.Close() })
+	router := newCompRouter(t, noRetryProxyConfig(), nil, cache.New(st), rt)
+
+	rec := compGet(router, "/items", "gzip")
+	assert.Equal(t, "MISS", rec.Header().Get("X-Cache"))
+	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, jsonPayload, decode(t, rec))
+
+	rec = compGet(router, "/items", "")
+	assert.Equal(t, "HIT", rec.Header().Get("X-Cache"))
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "a client without gzip never gets the gzip client's bytes")
+	assert.Equal(t, jsonPayload, rec.Body.String())
+
+	rec = compGet(router, "/items", "br")
+	assert.Equal(t, "HIT", rec.Header().Get("X-Cache"))
+	assert.Equal(t, "br", rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, jsonPayload, decode(t, rec))
+	assert.Contains(t, rec.Header().Values("Vary"), "Accept-Encoding")
+
+	assert.Equal(t, int32(1), b.calls.Load(), "one uncompressed entry serves every encoding")
+}
+
+func TestCompression_EncodedBackendResponsesAreNotCached(t *testing.T) {
+	encoded := gzipped(t, jsonPayload)
+	b := newCompBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		// A backend that ignores Accept-Encoding: identity.
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(encoded)
+	})
+	rt := compRoute(b.srv.URL)
+	rt.Cache = config.RouteCache{Enabled: boolPtr(true), TTL: config.Duration{Duration: time.Minute}}
+	st := store.NewMemoryStore()
+	t.Cleanup(func() { st.Close() })
+	router := newCompRouter(t, noRetryProxyConfig(), nil, cache.New(st), rt)
+
+	for range 2 {
+		rec := compGet(router, "/items", "gzip")
+		assert.Equal(t, "MISS", rec.Header().Get("X-Cache"))
+		assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"), "already encoded: passed through, not compressed twice")
+		assert.Equal(t, encoded, rec.Body.Bytes())
+	}
+	assert.Equal(t, int32(2), b.calls.Load(), "an encoded response is never stored")
 }
