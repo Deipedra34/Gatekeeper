@@ -383,7 +383,10 @@ func (cw *Writer) endBuffering(reason string) error {
 // handler expects: through the encoder's own flush when the response is
 // compressed. A body still being held back (its length unknown, and
 // still under min_size_bytes) is a stream the backend wants delivered
-// now, so it goes out uncompressed, and so does the rest of it.
+// now, so it goes out uncompressed, and so does the rest of it. A flush
+// before any of the body has arrived holds nothing back yet and is put
+// off until the body starts: httputil.ReverseProxy flushes the headers of
+// every response of unknown length that way, stream or not.
 func (cw *Writer) Flush() {
 	_ = cw.FlushError()
 }
@@ -396,6 +399,9 @@ func (cw *Writer) FlushError() error {
 	}
 	switch cw.state {
 	case stateBuffering:
+		if len(cw.buf) == 0 {
+			return nil
+		}
 		if err := cw.endBuffering(SkipStreaming); err != nil {
 			return err
 		}

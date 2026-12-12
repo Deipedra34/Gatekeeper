@@ -170,6 +170,31 @@ func TestWriter_UnknownLengthIsBufferedUpToTheThreshold(t *testing.T) {
 	assert.Equal(t, jsonBody, string(decode(t, "br", rec.Body.Bytes())))
 }
 
+func TestWriter_FlushBeforeTheBodyDoesNotEndBuffering(t *testing.T) {
+	// httputil.ReverseProxy flushes the headers of every response of
+	// unknown length before copying its body.
+	rec, res := respond(t, testPolicy(nil), http.MethodGet, "gzip", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte(jsonBody))
+		w.(http.Flusher).Flush()
+	})
+	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, jsonBody, string(decode(t, "gzip", rec.Body.Bytes())))
+	assert.True(t, res.Compressed())
+
+	// Once part of the body is held back, a flush still means a stream.
+	_, res = respond(t, testPolicy(nil), http.MethodGet, "gzip", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte(`{"tick":1}`))
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte(jsonBody))
+	})
+	assert.Equal(t, SkipStreaming, res.SkipReason)
+}
+
 func TestWriter_BufferedStatusIsKept(t *testing.T) {
 	rec, _ := respond(t, testPolicy(nil), http.MethodGet, "gzip", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
