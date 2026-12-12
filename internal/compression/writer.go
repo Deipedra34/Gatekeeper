@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"gatekeeper/internal/config"
 )
@@ -98,6 +99,21 @@ type Result struct {
 	// SkipReason says why a response wasn't compressed (one of the Skip*
 	// constants); "" when it was.
 	SkipReason string
+
+	// For a compressed response: the body's size before (BytesIn) and
+	// after (BytesOut) compression, and the time spent compressing it.
+	BytesIn  int64
+	BytesOut int64
+	Duration time.Duration
+}
+
+// Ratio is BytesOut / BytesIn for a compressed response (0.25: a quarter
+// of the original size); 0 when nothing was compressed.
+func (r Result) Ratio() float64 {
+	if r.BytesIn == 0 {
+		return 0
+	}
+	return float64(r.BytesOut) / float64(r.BytesIn)
 }
 
 // Compressed reports whether the response was compressed.
@@ -158,6 +174,7 @@ type Writer struct {
 
 	state  int
 	enc    Encoder
+	out    countingWriter // the encoder's output, on its way to w
 	result Result
 
 	// code and buf are the status and body held back while buffering.
@@ -290,7 +307,8 @@ func (cw *Writer) passthrough(code int, reason string) {
 // sent chunked, or with HTTP/2 framing), a strong ETag no longer
 // describes its bytes, and caches must key it by Accept-Encoding.
 func (cw *Writer) startCompressing(code int) {
-	enc, err := NewEncoder(cw.encoding, cw.policy.levels[cw.encoding], cw.w)
+	cw.out = countingWriter{w: cw.w}
+	enc, err := NewEncoder(cw.encoding, cw.policy.levels[cw.encoding], &cw.out)
 	if err != nil {
 		cw.passthrough(code, SkipClientNoSupport)
 		return
@@ -324,9 +342,18 @@ func (cw *Writer) Write(b []byte) (int, error) {
 		}
 	}
 	if cw.state == stateCompressing {
-		return cw.enc.Write(b)
+		return cw.encode(b)
 	}
 	return cw.w.Write(b)
+}
+
+// encode compresses b, counting it and the time it takes.
+func (cw *Writer) encode(b []byte) (int, error) {
+	start := time.Now()
+	n, err := cw.enc.Write(b)
+	cw.result.Duration += time.Since(start)
+	cw.result.BytesIn += int64(n)
+	return n, err
 }
 
 // writeBuffered writes the body held back while buffering, through the
@@ -339,7 +366,7 @@ func (cw *Writer) writeBuffered() error {
 	}
 	var err error
 	if cw.state == stateCompressing {
-		_, err = cw.enc.Write(buf)
+		_, err = cw.encode(buf)
 	} else {
 		_, err = cw.w.Write(buf)
 	}
@@ -373,7 +400,10 @@ func (cw *Writer) FlushError() error {
 			return err
 		}
 	case stateCompressing:
-		if err := cw.enc.Flush(); err != nil {
+		start := time.Now()
+		err := cw.enc.Flush()
+		cw.result.Duration += time.Since(start)
+		if err != nil {
 			return err
 		}
 	}
@@ -391,7 +421,10 @@ func (cw *Writer) Close() error {
 	if cw.state != stateCompressing {
 		return nil
 	}
+	start := time.Now()
 	err := cw.enc.Close()
+	cw.result.Duration += time.Since(start)
+	cw.result.BytesOut = cw.out.n
 	Release(cw.encoding, cw.policy.levels[cw.encoding], cw.enc)
 	cw.enc = nil
 	cw.state = statePassthrough
@@ -417,6 +450,18 @@ func (cw *Writer) Result() Result { return cw.result }
 // Unwrap lets http.ResponseController reach the wrapped writer, for
 // deadlines and the like.
 func (cw *Writer) Unwrap() http.ResponseWriter { return cw.w }
+
+// countingWriter counts the bytes written through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(b []byte) (int, error) {
+	n, err := c.w.Write(b)
+	c.n += int64(n)
+	return n, err
+}
 
 var (
 	_ io.WriteCloser = (*Writer)(nil)
