@@ -192,6 +192,30 @@ type Metrics struct {
 	// route's spec took, reading its body included, by route.
 	ValidationDuration *prometheus.HistogramVec
 
+	// CompressionResponses counts responses the gateway compressed, by
+	// route and algorithm ("gzip", "br"). CompressionSkipped counts
+	// responses on routes with compression enabled that went out
+	// uncompressed, by route and reason: "too_small", "type",
+	// "already_encoded", "no_transform", "range", "streaming",
+	// "client_no_support", "no_body" (HEAD, 204, 304), or "policy"
+	// (skip_paths, skip_when_authenticated). Routes without compression
+	// aren't counted at all.
+	CompressionResponses *prometheus.CounterVec
+	CompressionSkipped   *prometheus.CounterVec
+
+	// CompressionBytesIn and CompressionBytesOut are the bytes of the
+	// compressed responses' bodies before and after compression, by
+	// route and algorithm; their ratio is what compression saves.
+	CompressionBytesIn  *prometheus.CounterVec
+	CompressionBytesOut *prometheus.CounterVec
+
+	// CompressionRatio is each compressed response's size after
+	// compression over its size before (0.2: a fifth of the original),
+	// and CompressionDuration the time spent compressing it, both by
+	// route and algorithm.
+	CompressionRatio    *prometheus.HistogramVec
+	CompressionDuration *prometheus.HistogramVec
+
 	// IntrospectionCalls counts calls to the token introspection
 	// endpoint, by result: "active", "inactive", or "error" (no usable
 	// answer: unreachable, timed out, a non-200, or a malformed body).
@@ -670,6 +694,32 @@ func New() *Metrics {
 			Help:    "Time spent checking requests against a route's OpenAPI spec, reading the body included, by route.",
 			Buckets: []float64{0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25},
 		}, []string{"route"}),
+		CompressionResponses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_compression_responses_total",
+			Help: "Total number of responses the gateway compressed, by route and algorithm (gzip, br).",
+		}, []string{"route", "algorithm"}),
+		CompressionSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_compression_skipped_total",
+			Help: "Total number of responses on routes with compression enabled that went out uncompressed, by route and reason.",
+		}, []string{"route", "reason"}),
+		CompressionBytesIn: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_compression_bytes_in_total",
+			Help: "Total bytes of compressed responses' bodies before compression, by route and algorithm.",
+		}, []string{"route", "algorithm"}),
+		CompressionBytesOut: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_compression_bytes_out_total",
+			Help: "Total bytes of compressed responses' bodies after compression, by route and algorithm.",
+		}, []string{"route", "algorithm"}),
+		CompressionRatio: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_compression_ratio",
+			Help:    "Compressed size over original size of each compressed response, by route and algorithm.",
+			Buckets: []float64{0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1},
+		}, []string{"route", "algorithm"}),
+		CompressionDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_compression_duration_seconds",
+			Help:    "Time spent compressing each compressed response, by route and algorithm.",
+			Buckets: []float64{0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1},
+		}, []string{"route", "algorithm"}),
 		IntrospectionCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gatekeeper_introspection_calls_total",
 			Help: "Total number of calls to the token introspection endpoint, by result (active, inactive, error).",
@@ -769,6 +819,12 @@ func New() *Metrics {
 		m.ValidationRejected,
 		m.ValidationReportOnly,
 		m.ValidationDuration,
+		m.CompressionResponses,
+		m.CompressionSkipped,
+		m.CompressionBytesIn,
+		m.CompressionBytesOut,
+		m.CompressionRatio,
+		m.CompressionDuration,
 		m.IntrospectionCalls,
 		m.IntrospectionCache,
 		m.IntrospectionDuration,

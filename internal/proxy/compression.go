@@ -98,8 +98,20 @@ func encodedResponse(h http.Header) bool {
 }
 
 // recordCompression reports what became of a response on a compressing
-// route, on the request's server span.
-func (r *Router) recordCompression(req *http.Request, res compression.Result) {
+// route: in the compression metrics, and on the request's server span.
+func (r *Router) recordCompression(rt *route, req *http.Request, res compression.Result) {
+	if m := r.metrics; m != nil {
+		if res.Compressed() {
+			m.CompressionResponses.WithLabelValues(rt.label, res.Encoding).Inc()
+			m.CompressionBytesIn.WithLabelValues(rt.label, res.Encoding).Add(float64(res.BytesIn))
+			m.CompressionBytesOut.WithLabelValues(rt.label, res.Encoding).Add(float64(res.BytesOut))
+			m.CompressionRatio.WithLabelValues(rt.label, res.Encoding).Observe(res.Ratio())
+			m.CompressionDuration.WithLabelValues(rt.label, res.Encoding).Observe(res.Duration.Seconds())
+		} else if res.SkipReason != "" {
+			m.CompressionSkipped.WithLabelValues(rt.label, res.SkipReason).Inc()
+		}
+	}
+
 	encoding := res.Encoding
 	if encoding == "" {
 		encoding = "identity"
