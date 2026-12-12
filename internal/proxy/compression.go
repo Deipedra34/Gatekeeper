@@ -10,11 +10,11 @@ import (
 
 // newCompressionPolicy compiles rt's response compression; nil when it
 // has none, which leaves the route's responses exactly as before.
-func newCompressionPolicy(rt config.Route) *compression.Policy {
+func (r *Router) newCompressionPolicy(rt config.Route) *compression.Policy {
 	if !rt.CompressionEnabled() {
 		return nil
 	}
-	return compression.NewPolicy(*rt.Compression)
+	return compression.NewPolicy(*rt.Compression, compression.WithAPIKeyHeader(r.apiKeyHeader))
 }
 
 // compressWriter wraps w to compress the response to req, if rt

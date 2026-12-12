@@ -274,7 +274,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			validator:        validator,
 			validationStats:  validationStats,
 			grpc:             newGRPCSettings(rt),
-			compression:      newCompressionPolicy(rt),
+			compression:      r.newCompressionPolicy(rt),
 		})
 	}
 	r.specs = specs

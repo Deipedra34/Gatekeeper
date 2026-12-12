@@ -17,12 +17,29 @@ type Policy struct {
 	levels     map[string]int
 	minSize    int64
 	types      typeMatcher
+
+	skipPaths             []string
+	skipWhenAuthenticated bool
+	apiKeyHeader          string
+}
+
+// PolicyOption customises a Policy.
+type PolicyOption func(*Policy)
+
+// WithAPIKeyHeader names the header API keys arrive in, for
+// skip_when_authenticated (X-API-Key unless set).
+func WithAPIKeyHeader(name string) PolicyOption {
+	return func(p *Policy) {
+		if name != "" {
+			p.apiKeyHeader = name
+		}
+	}
 }
 
 // NewPolicy compiles a route's compression section, which must already
 // have been validated.
-func NewPolicy(cfg config.RouteCompression) *Policy {
-	return &Policy{
+func NewPolicy(cfg config.RouteCompression, opts ...PolicyOption) *Policy {
+	p := &Policy{
 		algorithms: append([]string(nil), cfg.Algorithms...),
 		levels: map[string]int{
 			config.CompressionGzip:   cfg.Level.GzipLevel(),
@@ -30,7 +47,47 @@ func NewPolicy(cfg config.RouteCompression) *Policy {
 		},
 		minSize: int64(cfg.MinSizeBytes),
 		types:   newTypeMatcher(cfg.ContentTypes),
+
+		skipPaths:             append([]string(nil), cfg.SkipPaths...),
+		skipWhenAuthenticated: cfg.SkipWhenAuthenticated,
+		apiKeyHeader:          "X-API-Key",
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
+}
+
+// excluded reports whether req's response must never be compressed: its
+// path is under one of skip_paths, or, with skip_when_authenticated, it
+// carries credentials. Both guard against BREACH, which needs a secret
+// and attacker-controlled input in the same compressed body.
+func (p *Policy) excluded(req *http.Request) bool {
+	for _, prefix := range p.skipPaths {
+		if pathUnder(req.URL.Path, prefix) {
+			return true
+		}
+	}
+	return p.skipWhenAuthenticated && authenticated(req, p.apiKeyHeader)
+}
+
+// pathUnder reports whether path is prefix or below it: "/account"
+// covers "/account" and "/account/keys" but not "/accounts".
+func pathUnder(path, prefix string) bool {
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	return len(path) == len(prefix) || strings.HasSuffix(prefix, "/") || path[len(prefix)] == '/'
+}
+
+// authenticated reports whether req carries credentials: an
+// Authorization header, an API key, a cookie (a session, typically), or
+// a client certificate.
+func authenticated(req *http.Request, apiKeyHeader string) bool {
+	if req.Header.Get("Authorization") != "" || req.Header.Get(apiKeyHeader) != "" || req.Header.Get("Cookie") != "" {
+		return true
+	}
+	return req.TLS != nil && len(req.TLS.PeerCertificates) > 0
 }
 
 // Result is what became of one response.
@@ -72,6 +129,9 @@ const (
 	// a body of unknown length the backend flushed before it reached
 	// min_size_bytes. Holding it back to compress it would delay it.
 	SkipStreaming = "streaming"
+	// SkipPolicy: the route excludes the request, by skip_paths or
+	// skip_when_authenticated.
+	SkipPolicy = "policy"
 )
 
 // Writer states.
@@ -94,6 +154,7 @@ type Writer struct {
 	policy   *Policy
 	encoding string // negotiated for this request; "" for none
 	head     bool   // a HEAD request: headers only
+	excluded bool   // the policy excludes the request
 
 	state  int
 	enc    Encoder
@@ -111,6 +172,7 @@ func (p *Policy) NewWriter(w http.ResponseWriter, req *http.Request) *Writer {
 		policy:   p,
 		encoding: Negotiate(p.algorithms, ParseAcceptEncoding(req.Header.Values("Accept-Encoding"))),
 		head:     req.Method == http.MethodHead,
+		excluded: p.excluded(req),
 	}
 }
 
@@ -127,6 +189,10 @@ func (cw *Writer) WriteHeader(code int) {
 		// An informational response (103 Early Hints): sent on, and the
 		// decision waits for the final one.
 		cw.w.WriteHeader(code)
+		return
+	}
+	if cw.excluded {
+		cw.passthrough(code, SkipPolicy)
 		return
 	}
 	h := cw.w.Header()
