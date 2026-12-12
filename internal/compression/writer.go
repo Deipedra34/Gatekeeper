@@ -58,6 +58,10 @@ const (
 	statePending     = iota // nothing decided: the headers haven't been written
 	statePassthrough        // the response goes out as the backend sent it
 	stateCompressing        // the body is compressed on its way out
+	// stateBuffering: the body's length is unknown, so it's held back
+	// until it reaches min_size_bytes (compressed) or ends first (sent
+	// as it is). The buffer never grows past min_size_bytes.
+	stateBuffering
 )
 
 // Writer is an http.ResponseWriter that compresses the response on its
@@ -72,6 +76,10 @@ type Writer struct {
 	state  int
 	enc    Encoder
 	result Result
+
+	// code and buf are the status and body held back while buffering.
+	code int
+	buf  []byte
 }
 
 // NewWriter wraps w for a response to req.
@@ -96,8 +104,13 @@ func (cw *Writer) WriteHeader(code int) {
 		cw.passthrough(code, SkipClientNoSupport)
 		return
 	}
-	if n, known := contentLength(cw.w.Header()); known && n < cw.policy.minSize {
+	n, known := contentLength(cw.w.Header())
+	if known && n < cw.policy.minSize {
 		cw.passthrough(code, SkipTooSmall)
+		return
+	}
+	if !known && cw.policy.minSize > 0 {
+		cw.state, cw.code = stateBuffering, code
 		return
 	}
 	cw.startCompressing(code)
@@ -151,16 +164,54 @@ func (cw *Writer) Write(b []byte) (int, error) {
 	if cw.state == statePending {
 		cw.WriteHeader(http.StatusOK)
 	}
+	if cw.state == stateBuffering {
+		if int64(len(cw.buf)+len(b)) < cw.policy.minSize {
+			cw.buf = append(cw.buf, b...)
+			return len(b), nil
+		}
+		// Big enough: compress what was held back, then carry on.
+		cw.startCompressing(cw.code)
+		if err := cw.writeBuffered(); err != nil {
+			return 0, err
+		}
+	}
 	if cw.state == stateCompressing {
 		return cw.enc.Write(b)
 	}
 	return cw.w.Write(b)
 }
 
+// writeBuffered writes the body held back while buffering, through the
+// encoder if the response is now compressed.
+func (cw *Writer) writeBuffered() error {
+	buf := cw.buf
+	cw.buf = nil
+	if len(buf) == 0 {
+		return nil
+	}
+	var err error
+	if cw.state == stateCompressing {
+		_, err = cw.enc.Write(buf)
+	} else {
+		_, err = cw.w.Write(buf)
+	}
+	return err
+}
+
+// endBuffering sends a held-back response uncompressed, for reason.
+func (cw *Writer) endBuffering(reason string) error {
+	cw.passthrough(cw.code, reason)
+	return cw.writeBuffered()
+}
+
 // Close finishes the response: the end of the compressed stream is
 // written, and the encoder goes back to its pool. It doesn't close the
 // wrapped writer.
 func (cw *Writer) Close() error {
+	if cw.state == stateBuffering {
+		// The body ended before reaching min_size_bytes.
+		return cw.endBuffering(SkipTooSmall)
+	}
 	if cw.state != stateCompressing {
 		return nil
 	}
