@@ -1,0 +1,192 @@
+package proxy
+
+import (
+	"bytes"
+	"compress/gzip"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/andybalholm/brotli"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"gatekeeper/internal/cache"
+	"gatekeeper/internal/config"
+	"gatekeeper/internal/metrics"
+)
+
+// jsonPayload is a few KiB of repetitive JSON, well over the default
+// minimum size and very compressible.
+var jsonPayload = "[" + strings.TrimSuffix(strings.Repeat(`{"id":42,"name":"widget","tags":["red","blue"],"price":9.99},`, 80), ",") + "]"
+
+// compBackend is a backend that records the Accept-Encoding and the
+// body of every request it gets and answers with respond (by default
+// jsonPayload as application/json); the first failFirst requests get a
+// 503 instead.
+type compBackend struct {
+	srv       *httptest.Server
+	calls     atomic.Int32
+	failFirst int32
+
+	mu        sync.Mutex
+	encodings []string
+	bodies    []string
+	codings   []string
+}
+
+func newCompBackend(t *testing.T, respond http.HandlerFunc) *compBackend {
+	t.Helper()
+	if respond == nil {
+		respond = func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, jsonPayload)
+		}
+	}
+	b := &compBackend{}
+	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		b.mu.Lock()
+		b.encodings = append(b.encodings, r.Header.Get("Accept-Encoding"))
+		b.bodies = append(b.bodies, string(body))
+		b.codings = append(b.codings, r.Header.Get("Content-Encoding"))
+		b.mu.Unlock()
+		if b.calls.Add(1) <= b.failFirst {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		respond(w, r)
+	}))
+	t.Cleanup(b.srv.Close)
+	return b
+}
+
+// sawEncodings is the Accept-Encoding of each request the backend got.
+func (b *compBackend) sawEncodings() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.encodings...)
+}
+
+// compRoute is a "/" route to target that compresses responses with
+// the defaults the config loader would apply.
+func compRoute(target string) config.Route {
+	return config.Route{PathPrefix: "/", Target: target, Compression: &config.RouteCompression{
+		Enabled:              true,
+		Algorithms:           []string{config.CompressionBrotli, config.CompressionGzip},
+		MinSizeBytes:         config.DefaultCompressionMinSizeBytes,
+		ContentTypes:         config.DefaultCompressionContentTypes,
+		MaxDecompressedBytes: config.DefaultCompressionMaxDecompressedBytes,
+	}}
+}
+
+func newCompRouter(t *testing.T, pc config.ProxyConfig, m *metrics.Metrics, c *cache.Cache, routes ...config.Route) *Router {
+	t.Helper()
+	router, err := NewRouter(routes, pc, m, c)
+	require.NoError(t, err)
+	t.Cleanup(router.Close)
+	return router
+}
+
+// compGet sends a GET for path with the given Accept-Encoding (none if
+// empty), plus any extra header pairs.
+func compGet(router http.Handler, path, acceptEncoding string, headers ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if acceptEncoding != "" {
+		req.Header.Set("Accept-Encoding", acceptEncoding)
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+// decode undoes the response's Content-Encoding.
+func decode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var r io.Reader
+	switch ce := rec.Header().Get("Content-Encoding"); ce {
+	case "":
+		return rec.Body.String()
+	case "gzip":
+		zr, err := gzip.NewReader(rec.Body)
+		require.NoError(t, err)
+		r = zr
+	case "br":
+		r = brotli.NewReader(rec.Body)
+	default:
+		t.Fatalf("unexpected Content-Encoding %q", ce)
+	}
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func gzipped(t *testing.T, s string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, err := io.WriteString(zw, s)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	return buf.Bytes()
+}
+
+func TestCompression_RouterCompressesAndAsksBackendForIdentity(t *testing.T) {
+	b := newCompBackend(t, nil)
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, compRoute(b.srv.URL))
+
+	for _, tc := range []struct{ accept, want string }{
+		{"gzip", "gzip"},
+		{"br", "br"},
+		{"gzip, deflate, br", "br"},
+		{"br;q=0.5, gzip", "gzip"},
+	} {
+		rec := compGet(router, "/items", tc.accept)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, tc.want, rec.Header().Get("Content-Encoding"), tc.accept)
+		assert.Contains(t, rec.Header().Values("Vary"), "Accept-Encoding")
+		assert.Empty(t, rec.Header().Get("Content-Length"))
+		assert.Less(t, rec.Body.Len(), len(jsonPayload))
+		assert.Equal(t, jsonPayload, decode(t, rec))
+	}
+	for _, ae := range b.sawEncodings() {
+		assert.Equal(t, "identity", ae, "the gateway compresses, so it asks the backend for identity")
+	}
+
+	rec := compGet(router, "/items", "")
+	assert.Empty(t, rec.Header().Get("Content-Encoding"), "no Accept-Encoding, no compression")
+	assert.Equal(t, jsonPayload, rec.Body.String())
+}
+
+func TestCompression_RoutesWithoutItAreUnchanged(t *testing.T) {
+	encoded := gzipped(t, jsonPayload)
+	b := newCompBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(encoded)
+			return
+		}
+		_, _ = io.WriteString(w, jsonPayload)
+	})
+	router := newCompRouter(t, noRetryProxyConfig(), nil, nil, config.Route{PathPrefix: "/", Target: b.srv.URL})
+
+	rec := compGet(router, "/items", "gzip, br")
+	assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"), "the backend's own encoding passes through")
+	assert.Equal(t, encoded, rec.Body.Bytes(), "byte for byte")
+	assert.Empty(t, rec.Header().Values("Vary"))
+
+	rec = compGet(router, "/items", "br")
+	assert.Empty(t, rec.Header().Get("Content-Encoding"))
+	assert.Equal(t, jsonPayload, rec.Body.String())
+	assert.Empty(t, rec.Header().Values("Vary"))
+
+	assert.Equal(t, []string{"gzip, br", "br"}, b.sawEncodings(), "Accept-Encoding is forwarded as the client sent it")
+}
