@@ -17,3 +17,4 @@ format: Title, Status, Context, Decision, Consequences.
 12. [OpenAPI request validation: kin-openapi, in the router, on a bounded copy of the body](0012-openapi-request-validation.md)
 13. [OAuth2 token introspection: cached by token hash, fail closed by default](0013-oauth2-token-introspection.md)
 14. [gRPC: a transparent, per-route relay with gateway errors as gRPC statuses](0014-grpc-transparent-proxy.md)
+15. [Response compression: in the router, outside the cache, gzip and brotli at moderate levels](0015-response-compression.md)
