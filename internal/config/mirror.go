@@ -25,6 +25,12 @@ const (
 // shadow backend.
 var DefaultMirrorMethods = []string{"GET", "HEAD", "OPTIONS"}
 
+// safeMirrorMethods are the methods that may be mirrored without
+// allow_unsafe_methods: RFC 9110's safe methods, which a well-behaved
+// backend never changes state for. Every other method — POST, PUT,
+// PATCH, DELETE, and any extension method — may.
+var safeMirrorMethods = map[string]bool{"GET": true, "HEAD": true, "OPTIONS": true, "TRACE": true}
+
 // Bounds on the mirror settings, so a typo can't have the gateway hold
 // unbounded work or memory for traffic nobody waits on.
 const (
@@ -67,6 +73,13 @@ type RouteMirror struct {
 	// Methods are the request methods mirrored. Defaults to the safe
 	// ones: GET, HEAD, and OPTIONS.
 	Methods []string `yaml:"methods,omitempty"`
+
+	// AllowUnsafeMethods must be true for Methods to list anything but
+	// GET, HEAD, OPTIONS, and TRACE. Mirroring POST, PUT, PATCH, or
+	// DELETE replays writes on the shadow backend: orders placed twice,
+	// emails sent twice, rows deleted from a shared database. A loud
+	// warning is logged at startup and on every reload while it's on.
+	AllowUnsafeMethods bool `yaml:"allow_unsafe_methods,omitempty"`
 
 	// MaxConcurrent caps the mirrored requests in flight on the route
 	// (the size of its worker pool), and QueueSize how many more may wait
@@ -142,6 +155,18 @@ func (m RouteMirror) MirrorsMethod(method string) bool {
 		}
 	}
 	return false
+}
+
+// UnsafeMethods returns the methods mirrored that aren't safe (see
+// AllowUnsafeMethods), in the order listed.
+func (m RouteMirror) UnsafeMethods() []string {
+	var out []string
+	for _, x := range m.EffectiveMethods() {
+		if !safeMirrorMethods[x] {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // EffectiveBackends returns the shadow backends with defaults applied: a
@@ -301,6 +326,9 @@ func (m *RouteMirror) validate(where string, rt Route) error {
 			return fmt.Errorf("%s.methods[%d]: %s is listed twice", where, j, method)
 		}
 		seenMethods[method] = true
+	}
+	if unsafe := m.UnsafeMethods(); len(unsafe) > 0 && !m.AllowUnsafeMethods {
+		return fmt.Errorf("%s.methods lists %s, which can change state: mirroring it replays writes on the shadow backend. Set allow_unsafe_methods: true to do it anyway", where, strings.Join(unsafe, ", "))
 	}
 	if m.MaxConcurrent < 1 || m.MaxConcurrent > maxMirrorConcurrent {
 		return fmt.Errorf("%s.max_concurrent must be between 1 and %d", where, maxMirrorConcurrent)
