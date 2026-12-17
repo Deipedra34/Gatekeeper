@@ -25,6 +25,24 @@ const (
 // shadow backend.
 var DefaultMirrorMethods = []string{"GET", "HEAD", "OPTIONS"}
 
+// Mirror compare body modes, for MirrorCompare.Body.
+const (
+	MirrorCompareBodyNone  = "none"
+	MirrorCompareBodyExact = "exact"
+	MirrorCompareBodyJSON  = "json"
+)
+
+// Mirror compare defaults and bounds.
+const (
+	DefaultMirrorCompareMaxBodyBytes = 64 << 10 // 64 KiB
+	DefaultMirrorDiffBufferSize      = 50
+
+	maxMirrorCompareBodyBytes = 1 << 20 // 1 MiB
+	maxMirrorDiffBufferSize   = 1000
+	maxMirrorCompareHeaders   = 32
+	maxMirrorIgnoreFields     = 64
+)
+
 // safeMirrorMethods are the methods that may be mirrored without
 // allow_unsafe_methods: RFC 9110's safe methods, which a well-behaved
 // backend never changes state for. Every other method — POST, PUT,
@@ -118,12 +136,140 @@ type RouteMirror struct {
 	// variant served them.
 	Variants []string `yaml:"variants,omitempty"`
 
+	// Compare compares each mirrored response with the primary's and
+	// counts and records the differences. Nil (the default) doesn't read
+	// mirrored responses beyond their status.
+	Compare *MirrorCompare `yaml:"compare,omitempty"`
+
 	// CircuitBreaker is the shadow backends' own circuit breaker, one per
 	// shadow backend: a broken shadow backend stops getting mirrored
 	// requests for open_duration, then gets a trial one. It shares
 	// nothing with the route's breakers. Enabled by default, with a
 	// failure_threshold of 5 and an open_duration of 30s.
 	CircuitBreaker RouteCircuitBreaker `yaml:"circuit_breaker,omitempty"`
+}
+
+// MirrorCompare configures the comparison of mirrored responses with
+// the primary backend's. Only what's needed to tell them apart is kept:
+// mismatches are recorded with header names, redacted values, body sizes
+// and hashes, and the paths of differing JSON fields — never a body.
+type MirrorCompare struct {
+	// Enabled turns comparison on. Defaults to false.
+	Enabled bool `yaml:"enabled"`
+
+	// Status compares status codes. Defaults to true.
+	Status *bool `yaml:"status,omitempty"`
+
+	// Headers lists the response headers compared, by name. Empty
+	// compares none.
+	Headers []string `yaml:"headers,omitempty"`
+
+	// Body is how bodies are compared: "exact" (byte for byte, the
+	// default), "json" (as JSON values, so key order and whitespace don't
+	// matter, without ignore_fields), or "none".
+	Body string `yaml:"body,omitempty"`
+
+	// IgnoreFields are JSON fields left out of a json comparison, such as
+	// timestamps and generated IDs. A bare name ("updated_at") is ignored
+	// at any depth; a dotted path ("data.id") only there, from the root,
+	// with "*" matching any key or array index ("items.*.id").
+	IgnoreFields []string `yaml:"ignore_fields,omitempty"`
+
+	// MaxBodyBytes is how much of each body is kept for comparing; bodies
+	// longer than that aren't compared, and count as skipped. Defaults to
+	// 64 KiB, at most 1 MiB.
+	MaxBodyBytes int64 `yaml:"max_body_bytes,omitempty"`
+
+	// LatencyThreshold, when set, counts a mirrored response that took
+	// this much longer, or shorter, than the primary's as a mismatch.
+	// 0 (the default) only records the difference.
+	LatencyThreshold Duration `yaml:"latency_threshold,omitempty"`
+
+	// DiffBufferSize is how many recent mismatches are kept for
+	// GET /admin/v1/mirror/{route}/diffs. Defaults to 50, at most 1000.
+	DiffBufferSize int `yaml:"diff_buffer_size,omitempty"`
+
+	// LogMismatches logs a redacted one-line summary of each mismatch,
+	// rate limited. Defaults to true.
+	LogMismatches *bool `yaml:"log_mismatches,omitempty"`
+}
+
+// CompareStatus reports whether status codes are compared.
+func (c MirrorCompare) CompareStatus() bool { return c.Status == nil || *c.Status }
+
+// ShouldLogMismatches reports whether mismatches are logged.
+func (c MirrorCompare) ShouldLogMismatches() bool {
+	return c.LogMismatches == nil || *c.LogMismatches
+}
+
+// EffectiveBody returns Body, defaulting to exact.
+func (c MirrorCompare) EffectiveBody() string {
+	if c.Body == "" {
+		return MirrorCompareBodyExact
+	}
+	return c.Body
+}
+
+// CompareEnabled reports whether mirrored responses are compared.
+func (m RouteMirror) CompareEnabled() bool {
+	return m.Compare != nil && m.Compare.Enabled
+}
+
+func (c *MirrorCompare) applyDefaults() {
+	if c.Status == nil {
+		t := true
+		c.Status = &t
+	}
+	if c.Body == "" {
+		c.Body = MirrorCompareBodyExact
+	}
+	if c.MaxBodyBytes == 0 {
+		c.MaxBodyBytes = DefaultMirrorCompareMaxBodyBytes
+	}
+	if c.DiffBufferSize == 0 {
+		c.DiffBufferSize = DefaultMirrorDiffBufferSize
+	}
+	if c.LogMismatches == nil {
+		t := true
+		c.LogMismatches = &t
+	}
+}
+
+func (c *MirrorCompare) validate(where string) error {
+	switch c.EffectiveBody() {
+	case MirrorCompareBodyNone, MirrorCompareBodyExact, MirrorCompareBodyJSON:
+	default:
+		return fmt.Errorf("%s.body must be none, exact, or json, got %q", where, c.Body)
+	}
+	if len(c.IgnoreFields) > 0 && c.EffectiveBody() != MirrorCompareBodyJSON {
+		return fmt.Errorf("%s.ignore_fields only applies to body: json", where)
+	}
+	if len(c.IgnoreFields) > maxMirrorIgnoreFields {
+		return fmt.Errorf("%s.ignore_fields: at most %d", where, maxMirrorIgnoreFields)
+	}
+	for j, f := range c.IgnoreFields {
+		if f == "" || strings.HasPrefix(f, ".") || strings.HasSuffix(f, ".") || strings.Contains(f, "..") {
+			return fmt.Errorf("%s.ignore_fields[%d]: %q must be a field name or a dotted path such as data.id", where, j, f)
+		}
+	}
+	if len(c.Headers) > maxMirrorCompareHeaders {
+		return fmt.Errorf("%s.headers: at most %d", where, maxMirrorCompareHeaders)
+	}
+	for j, h := range c.Headers {
+		if !validHeaderName(h) {
+			return fmt.Errorf("%s.headers[%d]: %q is not a valid header name", where, j, h)
+		}
+	}
+	if c.MaxBodyBytes < 0 || c.MaxBodyBytes > maxMirrorCompareBodyBytes {
+		return fmt.Errorf("%s.max_body_bytes must be between 0 and %d", where, maxMirrorCompareBodyBytes)
+	}
+	if c.LatencyThreshold.Duration < 0 {
+		return fmt.Errorf("%s.latency_threshold must be >= 0", where)
+	}
+	if c.DiffBufferSize < 1 || c.DiffBufferSize > maxMirrorDiffBufferSize {
+		return fmt.Errorf("%s.diff_buffer_size must be between 1 and %d", where, maxMirrorDiffBufferSize)
+	}
+	return nil
 }
 
 // MirrorEnabled reports whether the route mirrors requests.
@@ -225,6 +371,9 @@ func (m *RouteMirror) applyDefaults() {
 	}
 	if m.LBStrategy == "" {
 		m.LBStrategy = LBRoundRobin
+	}
+	if m.Compare != nil {
+		m.Compare.applyDefaults()
 	}
 
 	cb := &m.CircuitBreaker
@@ -367,6 +516,12 @@ func (m *RouteMirror) validate(where string, rt Route) error {
 			if !names[v] {
 				return fmt.Errorf("%s.variants[%d]: the route's traffic_split has no variant %q", where, j, v)
 			}
+		}
+	}
+
+	if m.Compare != nil {
+		if err := m.Compare.validate(where + ".compare"); err != nil {
+			return err
 		}
 	}
 
