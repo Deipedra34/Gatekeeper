@@ -160,6 +160,11 @@ func (t *retryTransport) roundTrip(req *http.Request, b *lb.Backend) (*http.Resp
 			return abortResponse(req, d.AbortStatus), nil
 		}
 	}
+	if t.mirrored {
+		if mc := mirrorCallFrom(req.Context()); mc != nil {
+			mc.markForwarded()
+		}
+	}
 	return b.Settings().Transport.RoundTrip(req)
 }
 

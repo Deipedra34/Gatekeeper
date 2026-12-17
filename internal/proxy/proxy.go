@@ -280,10 +280,12 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 		if validator != nil {
 			validationStats = r.validationStats.For(label)
 		}
+		transport := newRetryTransport(proxyCfg, m, label, pool)
+		transport.mirrored = mr != nil
 		proxy := &httputil.ReverseProxy{
 			Director:     director,
 			ErrorHandler: errorHandler(label),
-			Transport:    newRetryTransport(proxyCfg, m, label, pool),
+			Transport:    transport,
 		}
 		r.routes = append(r.routes, route{
 			pathPrefix:       rt.PathPrefix,
@@ -868,6 +870,11 @@ type retryTransport struct {
 	metrics *metrics.Metrics
 	route   string
 	pool    *lb.Pool
+
+	// mirrored is set on a mirroring route's transport, which then
+	// snapshots each request chosen for mirroring (see mirrorCall). Other
+	// routes' transports never look.
+	mirrored bool
 }
 
 func newRetryTransport(cfg config.ProxyConfig, m *metrics.Metrics, routeLabel string, pool *lb.Pool) *retryTransport {
@@ -885,6 +892,14 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	bodyBytes, err := drainBody(req)
 	if err != nil {
 		return nil, err
+	}
+	if t.mirrored {
+		// The request as forwarded, transforms applied, and the body the
+		// retries replay: the mirror reads its own copy of these, so the
+		// primary's body is never read twice or held back for it.
+		if mc := mirrorCallFrom(req.Context()); mc != nil {
+			mc.capture(req, bodyBytes)
+		}
 	}
 
 	maxAttempts := t.retry.MaxRetries + 1

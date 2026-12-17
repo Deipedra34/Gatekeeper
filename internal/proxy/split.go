@@ -56,6 +56,8 @@ func (r *Router) buildVariants(rt config.Route, label string, proxyCfg config.Pr
 		if err != nil {
 			return nil, nil, err
 		}
+		transport := newRetryTransport(proxyCfg, m, label, pool)
+		transport.mirrored = rt.MirrorEnabled()
 		variants[i] = variant{
 			name:        vc.Name,
 			pool:        pool,
@@ -63,7 +65,7 @@ func (r *Router) buildVariants(rt config.Route, label string, proxyCfg config.Pr
 			proxy: &httputil.ReverseProxy{
 				Director:     director,
 				ErrorHandler: errorHandler(label),
-				Transport:    newRetryTransport(proxyCfg, m, label, pool),
+				Transport:    transport,
 			},
 		}
 	}

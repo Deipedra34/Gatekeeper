@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"gatekeeper/internal/circuitbreaker"
@@ -41,6 +43,11 @@ type mirrorRoute struct {
 	// transports are the shadow backends' HTTP transports, so the router
 	// can close their idle connections when it's closed.
 	transports []*http.Transport
+
+	// headers decides which forwarded headers a mirrored request gets,
+	// and maxBody is the largest request body mirrored.
+	headers mirror.HeaderPolicy
+	maxBody int64
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -49,7 +56,11 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		return nil, nil
 	}
 	cfg := *rt.Mirror
-	mr := &mirrorRoute{state: gen.Route(label, cfg)}
+	mr := &mirrorRoute{
+		state:   gen.Route(label, cfg),
+		headers: mirror.NewHeaderPolicy(cfg.ExcludeHeaders, cfg.ForwardCredentials, r.apiKeyHeader),
+		maxBody: cfg.MaxBodyBytes,
+	}
 	var backends []*lb.Backend
 	for _, bc := range cfg.EffectiveBackends() {
 		target, err := url.Parse(bc.Target)
@@ -103,4 +114,67 @@ func (mr *mirrorRoute) closeIdle() {
 	for _, t := range mr.transports {
 		t.CloseIdleConnections()
 	}
+}
+
+// Reasons a request chosen for mirroring wasn't mirrored after all: the
+// "reason" label of gatekeeper_mirror_dropped_total.
+const (
+	mirrorDropQueueFull    = "queue_full"
+	mirrorDropBodyTooLarge = "body_too_large"
+	mirrorDropAutoDisabled = "auto_disabled"
+	mirrorDropCircuitOpen  = "circuit_open"
+	mirrorDropShutdown     = "shutdown"
+)
+
+// mirrorCall follows one request chosen for mirroring through the
+// primary path. The retry transport fills it in: the snapshot of the
+// request as forwarded, and whether it really reached a backend. The
+// router hands it to the route's worker pool once the primary is done.
+type mirrorCall struct {
+	route   *mirrorRoute
+	variant string
+
+	mu        sync.Mutex
+	snapshot  *mirror.Snapshot
+	skip      string
+	forwarded bool
+}
+
+type mirrorCallKey struct{}
+
+// withMirrorCall returns req carrying mc, for the retry transport.
+func withMirrorCall(req *http.Request, mc *mirrorCall) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), mirrorCallKey{}, mc))
+}
+
+// mirrorCallFrom returns the mirrorCall ctx carries, if any.
+func mirrorCallFrom(ctx context.Context) *mirrorCall {
+	mc, _ := ctx.Value(mirrorCallKey{}).(*mirrorCall)
+	return mc
+}
+
+// capture snapshots req, the request exactly as the gateway forwards it,
+// whose body the retry transport has already buffered into body. Only
+// the first call counts: retries forward the same request.
+func (mc *mirrorCall) capture(req *http.Request, body []byte) {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.snapshot != nil || mc.skip != "" {
+		return
+	}
+	if !mirror.BodyFits(req.ContentLength, body, mc.route.maxBody) {
+		mc.skip = mirrorDropBodyTooLarge
+		return
+	}
+	mc.snapshot = mirror.NewSnapshot(req, body, mc.route.headers)
+}
+
+// markForwarded records that an attempt really went to a primary
+// backend: a request failed fast by an open circuit or no healthy
+// backend, or answered by an injected fault in place of the backend, is
+// never mirrored.
+func (mc *mirrorCall) markForwarded() {
+	mc.mu.Lock()
+	mc.forwarded = true
+	mc.mu.Unlock()
 }
