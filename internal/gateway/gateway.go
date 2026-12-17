@@ -462,6 +462,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	g.logAccessControl(cfg)
 	g.logTrafficSplits(router.SplitRoutes())
 	g.logValidation(router.Validators())
+	g.logMirrors(cfg)
 
 	mws := []middleware.Middleware{
 		// Outermost but for tracing, so every refusal of a gRPC call —
