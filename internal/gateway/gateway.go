@@ -206,12 +206,13 @@ func (g *Gateway) install(cfg *config.Config, b *built, tp *tracing.Provider) {
 }
 
 // Close stops background work tied to the current config — active
-// health checks on backends, and fault rules' expiry timer. Call it on
-// shutdown.
+// health checks on backends, fault rules' expiry timer, and any mirrored
+// request ShutdownMirrors left running. Call it on shutdown.
 func (g *Gateway) Close() {
 	if r := g.router.Load(); r != nil {
 		r.Close()
 	}
+	g.mirrors.Close()
 	g.faults.Close()
 	if in := g.introspector.Load(); in != nil {
 		in.in.Close()
@@ -288,6 +289,16 @@ func (g *Gateway) ShutdownWebSockets(ctx context.Context) error {
 func (g *Gateway) ShutdownGRPC(ctx context.Context) error {
 	drain := g.Config().Server.HTTP2.WithDefaults(g.Config().Server).DrainTimeout.Duration
 	return g.grpcHub.Shutdown(ctx, drain)
+}
+
+// ShutdownMirrors stops the mirroring routes taking new mirrored
+// requests, and lets those queued and in flight finish until ctx is
+// done; then the rest are cancelled. It returns once none is running:
+// nil if they all finished in time, ctx's error otherwise. Call it once
+// the HTTP server has drained, so the last requests' copies are queued
+// before it starts.
+func (g *Gateway) ShutdownMirrors(ctx context.Context) error {
+	return g.mirrors.Shutdown(ctx)
 }
 
 // Reload re-reads and validates the config file the gateway was started

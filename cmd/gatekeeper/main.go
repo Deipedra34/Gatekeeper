@@ -24,8 +24,9 @@
 // HTTP/2 connection a GOAWAY, finishes in-flight requests, closes
 // proxied WebSocket connections with a Close frame, and ends gRPC
 // streams still open after server.http2.drain_timeout with UNAVAILABLE,
-// all within a 10s shutdown window, then flushes any buffered trace
-// spans (up to 5s more).
+// and lets mirrored requests still queued or in flight finish, all
+// within a 10s shutdown window, then flushes any buffered trace spans
+// (up to 5s more).
 package main
 
 import (
@@ -192,6 +193,12 @@ func main() {
 	}
 	if err := <-grpcDone; err != nil {
 		log.Printf("gatekeeper: gRPC streams did not close in time and were dropped: %v", err)
+	}
+	// Once no request can queue another, mirrored requests still waiting
+	// or running get the rest of the window; the client responses they
+	// copy were all sent already.
+	if err := gw.ShutdownMirrors(shutdownCtx); err != nil {
+		log.Printf("gatekeeper: mirrored requests did not finish in time and were cancelled: %v", err)
 	}
 	gw.Close() // stop backend health checks
 
