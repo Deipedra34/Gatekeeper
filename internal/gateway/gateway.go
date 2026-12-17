@@ -25,6 +25,7 @@ import (
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/middleware"
+	"gatekeeper/internal/mirror"
 	"gatekeeper/internal/proxy"
 	"gatekeeper/internal/ratelimiter"
 	"gatekeeper/internal/ratelimiter/store"
@@ -67,6 +68,13 @@ type Gateway struct {
 	// grpcHub tracks gRPC calls in flight. Like wsHub it outlives
 	// reloads, so concurrency limits span them.
 	grpcHub *proxy.GRPCHub
+
+	// mirrors holds the mirroring routes' worker pools and the mirror
+	// state worth keeping across reloads: shadow circuit breakers,
+	// auto_disable guards, recent mismatches. Like wsHub it outlives every
+	// reload, so a reload never drops a mirrored request in flight, and
+	// shutdown drains them all.
+	mirrors *mirror.Hub
 
 	// faults holds the fault injection rules. It outlives reloads, so a
 	// rule's max_duration counts from when it came into force, not from
@@ -154,6 +162,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		authLog:         accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 
 		introspectionStats: introspection.NewStats(),
+		mirrors:            mirror.NewHub(logger),
 	}
 	g.splits = split.NewRegistry(split.WithEvents(g.onSplitEvent))
 	g.faults = fault.NewRegistry(fault.WithEvents(g.onFaultEvent))
@@ -163,6 +172,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		m.SetVariantWeightSource(g.variantWeights)
 		m.SetFaultSource(g.faultRoutes)
 		m.SetIntrospectionBreakerSource(g.introspectionBreakerState)
+		m.SetMirrorSource(g.mirrors.States)
 	}
 	for _, opt := range opts {
 		opt(g)
@@ -384,6 +394,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		proxy.WithSplitRegistry(g.splits), proxy.WithAPIKeyHeader(cfg.Auth.Header),
 		proxy.WithFaultRegistry(g.faults), proxy.WithMetricsPath(cfg.Metrics.Path),
 		proxy.WithValidationLog(g.validationLog), proxy.WithValidationStats(g.validationStats),
+		proxy.WithMirrorHub(g.mirrors),
 	}
 	if prev != nil {
 		opts = append(opts, proxy.WithPrevious(prev))
