@@ -32,6 +32,8 @@ type Pool struct {
 	closed bool
 
 	panics  atomic.Uint64
+	dropped atomic.Uint64
+	running atomic.Int64
 	onPanic func(recovered any)
 }
 
@@ -77,11 +79,15 @@ func (p *Pool) run(t Task) {
 			}
 		}
 	}()
+	p.running.Add(1)
+	defer p.running.Add(-1)
 	t(p.ctx)
 }
 
-// Submit queues t without ever waiting: it reports false, and t never
-// runs, when the pool is closed.
+// Submit queues t without ever waiting: when the queue is full, t is
+// dropped and counted (see Dropped) instead, and Submit reports false.
+// It reports false, too, without counting a drop, once the pool is
+// closed.
 func (p *Pool) Submit(t Task) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -92,9 +98,23 @@ func (p *Pool) Submit(t Task) bool {
 	case p.tasks <- t:
 		return true
 	default:
+		p.dropped.Add(1)
 		return false
 	}
 }
+
+// Dropped returns how many tasks Submit dropped because the queue was
+// full.
+func (p *Pool) Dropped() uint64 { return p.dropped.Load() }
+
+// Depth returns how many tasks are queued, waiting for a worker.
+func (p *Pool) Depth() int { return len(p.tasks) }
+
+// Capacity returns the queue's size.
+func (p *Pool) Capacity() int { return cap(p.tasks) }
+
+// Running returns how many tasks workers are running right now.
+func (p *Pool) Running() int { return int(p.running.Load()) }
 
 // Panics returns how many tasks have panicked.
 func (p *Pool) Panics() uint64 { return p.panics.Load() }
