@@ -78,3 +78,22 @@ func TestRequestLogger_AddsTheResponseEncoding(t *testing.T) {
 
 	NoteEncoding(httptest.NewRequest(http.MethodGet, "/", nil).Context(), "gzip") // without the logger: harmless
 }
+
+func TestRequestLogger_AddsWhetherTheRequestWasMirrored(t *testing.T) {
+	line := logLine(t, func(w http.ResponseWriter, r *http.Request) {
+		NoteMirrored(r.Context(), true)
+	})
+	assert.True(t, strings.HasSuffix(line, " 203.0.113.7:4000 mirrored=true"), line)
+
+	line = logLine(t, func(w http.ResponseWriter, r *http.Request) {
+		NoteVariant(r.Context(), "canary")
+		NoteEncoding(r.Context(), "gzip")
+		NoteMirrored(r.Context(), false)
+	})
+	assert.True(t, strings.HasSuffix(line, " variant=canary encoding=gzip mirrored=false"), line)
+
+	line = logLine(t, func(w http.ResponseWriter, r *http.Request) {})
+	assert.NotContains(t, line, "mirrored=", "nothing on a route that doesn't mirror")
+
+	NoteMirrored(httptest.NewRequest(http.MethodGet, "/", nil).Context(), true) // without the logger: harmless
+}

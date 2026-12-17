@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/metrics"
+	"gatekeeper/internal/middleware"
 )
 
 // post sends a POST of body through router.
@@ -305,4 +307,29 @@ func TestMirror_DisabledSectionMirrorsNothing(t *testing.T) {
 	assert.Nil(t, router.routes[0].mirror)
 	mirrorGet(router, "/x")
 	shadow.never(t, "enabled: false")
+}
+
+func TestMirror_RequestLogSaysWhetherTheRequestWasMirrored(t *testing.T) {
+	checkLeaks(t)
+	primary := newShadowBackend(t, "primary", nil)
+	shadow := newShadowBackend(t, "shadow", nil)
+	zero := 0.0
+	sampled := mirrorSection(shadow.URL())
+	sampled.SamplePercent = &zero
+	rtNone := config.Route{PathPrefix: "/none", Target: primary.URL(), Mirror: sampled}
+	rtAll := config.Route{PathPrefix: "/all", Target: primary.URL(), Mirror: mirrorSection(shadow.URL())}
+	rtOff := config.Route{PathPrefix: "/off", Target: primary.URL()}
+	router := newMirrorRouter(t, nil, rtNone, rtAll, rtOff)
+
+	var buf syncBuffer
+	logged := middleware.RequestLogger(log.New(&buf, "", 0))(router)
+	line := func(path string) string {
+		before := len(buf.String())
+		serveMirror(logged, httptest.NewRequest(http.MethodGet, path, nil))
+		return strings.TrimSpace(buf.String()[before:])
+	}
+	assert.True(t, strings.HasSuffix(line("/all"), " mirrored=true"))
+	assert.True(t, strings.HasSuffix(line("/none"), " mirrored=false"), "not sampled")
+	assert.NotContains(t, line("/off"), "mirrored=", "a route without mirroring logs as before")
+	shadow.waitFor(t, 1)
 }
