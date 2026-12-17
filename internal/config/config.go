@@ -731,6 +731,9 @@ func (c *Config) validate() error {
 	if err := c.validateCompression(); err != nil {
 		return err
 	}
+	if err := c.validateMirrors(); err != nil {
+		return err
+	}
 
 	usesAPIKey, usesJWT, usesEither, usesMTLS, usesIntrospection := false, false, false, false, false
 	for i, r := range c.Routes {

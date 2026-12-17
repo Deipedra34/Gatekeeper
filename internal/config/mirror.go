@@ -1,6 +1,9 @@
 package config
 
 import (
+	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -15,6 +18,17 @@ const (
 
 	DefaultMirrorBreakerFailures     = 5
 	DefaultMirrorBreakerOpenDuration = 30 * time.Second
+)
+
+// Bounds on the mirror settings, so a typo can't have the gateway hold
+// unbounded work or memory for traffic nobody waits on.
+const (
+	maxMirrorConcurrent   = 1024
+	maxMirrorQueueSize    = 100000
+	maxMirrorTimeout      = 5 * time.Minute
+	maxMirrorBodyBytes    = 64 << 20 // 64 MiB
+	maxMirrorBackends     = 16
+	maxMirrorHostOverride = 255
 )
 
 // RouteMirror copies a share of a route's requests to one or more shadow
@@ -178,4 +192,117 @@ func (m *RouteMirror) applyDefaults() {
 	if cb.HalfOpenFailuresToReopen == 0 {
 		cb.HalfOpenFailuresToReopen = 1
 	}
+}
+
+func (c *Config) validateMirrors() error {
+	for i, rt := range c.Routes {
+		m := rt.Mirror
+		if m == nil {
+			continue
+		}
+		where := fmt.Sprintf("routes[%d].mirror", i)
+		if rt.GRPCEnabled() && m.Enabled {
+			return fmt.Errorf("%s does not apply to gRPC routes: gRPC calls, streaming ones above all, are never mirrored; remove it or grpc.enabled", where)
+		}
+		if err := m.validate(where, rt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *RouteMirror) validate(where string, rt Route) error {
+	if m.Enabled && len(m.Backends) == 0 {
+		return fmt.Errorf("%s.backends: at least one shadow backend is required when mirroring is enabled", where)
+	}
+	if len(m.Backends) > maxMirrorBackends {
+		return fmt.Errorf("%s.backends: at most %d shadow backends", where, maxMirrorBackends)
+	}
+	primary := map[string]bool{}
+	for _, b := range rt.EffectiveBackends() {
+		primary[strings.TrimSuffix(b.Target, "/")] = true
+	}
+	if rt.TrafficSplit != nil {
+		for j := range rt.TrafficSplit.Variants {
+			for _, b := range rt.VariantRoute(j).EffectiveBackends() {
+				primary[strings.TrimSuffix(b.Target, "/")] = true
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for j, b := range m.EffectiveBackends() {
+		bw := fmt.Sprintf("%s.backends[%d]", where, j)
+		u, err := url.Parse(b.Target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("%s: target %q must be an http:// or https:// URL with a host", bw, b.Target)
+		}
+		if m.Backends[j].Weight < 0 {
+			return fmt.Errorf("%s: weight must be >= 0", bw)
+		}
+		if seen[b.Target] {
+			return fmt.Errorf("%s: target %q is listed twice", bw, b.Target)
+		}
+		seen[b.Target] = true
+		if primary[strings.TrimSuffix(b.Target, "/")] {
+			return fmt.Errorf("%s: target %q is one of the route's own backends; a shadow backend must be a separate service", bw, b.Target)
+		}
+		if err := b.BackendTLS.validate(b.Target); err != nil {
+			return fmt.Errorf("%s: %w", bw, err)
+		}
+	}
+	switch m.EffectiveLBStrategy() {
+	case LBRoundRobin, LBLeastConnections, LBWeightedRoundRobin, LBRandom, LBIPHash:
+	default:
+		return fmt.Errorf("%s.lb_strategy must be one of round_robin, least_connections, weighted_round_robin, random, ip_hash, got %q", where, m.LBStrategy)
+	}
+
+	if p := m.EffectiveSamplePercent(); p < 0 || p > 100 {
+		return fmt.Errorf("%s.sample_percent must be between 0 and 100, got %g", where, p)
+	}
+	if m.MaxConcurrent < 1 || m.MaxConcurrent > maxMirrorConcurrent {
+		return fmt.Errorf("%s.max_concurrent must be between 1 and %d", where, maxMirrorConcurrent)
+	}
+	if m.QueueSize < 1 || m.QueueSize > maxMirrorQueueSize {
+		return fmt.Errorf("%s.queue_size must be between 1 and %d", where, maxMirrorQueueSize)
+	}
+	if m.Timeout.Duration <= 0 || m.Timeout.Duration > maxMirrorTimeout {
+		return fmt.Errorf("%s.timeout must be > 0 and at most %s", where, maxMirrorTimeout)
+	}
+	if m.MaxBodyBytes < 0 || m.MaxBodyBytes > maxMirrorBodyBytes {
+		return fmt.Errorf("%s.max_body_bytes must be between 0 and %d", where, maxMirrorBodyBytes)
+	}
+	for j, h := range m.ExcludeHeaders {
+		if !validHeaderName(h) {
+			return fmt.Errorf("%s.exclude_headers[%d]: %q is not a valid header name", where, j, h)
+		}
+	}
+	if h := m.HostOverride; h != "" {
+		if len(h) > maxMirrorHostOverride || strings.ContainsAny(h, "/?#@ \t") {
+			return fmt.Errorf("%s.host_override %q must be a bare host[:port], without a scheme or path", where, h)
+		}
+		if _, err := url.Parse("http://" + h); err != nil {
+			return fmt.Errorf("%s.host_override %q is not a valid host", where, h)
+		}
+	}
+	if len(m.Variants) > 0 {
+		if rt.TrafficSplit == nil {
+			return fmt.Errorf("%s.variants only applies to a route with a traffic_split", where)
+		}
+		names := map[string]bool{}
+		for _, v := range rt.TrafficSplit.Variants {
+			names[v.Name] = true
+		}
+		for j, v := range m.Variants {
+			if !names[v] {
+				return fmt.Errorf("%s.variants[%d]: the route's traffic_split has no variant %q", where, j, v)
+			}
+		}
+	}
+
+	cb := m.CircuitBreaker
+	if cb.FailureThreshold < 0 || cb.OpenDuration.Duration < 0 || cb.HalfOpenMaxRequests < 0 ||
+		cb.HalfOpenSuccessesToClose < 0 || cb.HalfOpenFailuresToReopen < 0 {
+		return fmt.Errorf("%s.circuit_breaker values must be >= 0", where)
+	}
+	return nil
 }
