@@ -50,6 +50,19 @@ services:
       INTROSPECTION_CLIENT_ID: gatekeeper
       INTROSPECTION_CLIENT_SECRET: ${GATEKEEPER_INTROSPECTION_SECRET:-gatekeeper-demo-secret}
 
+  # A second copy of the mock backend that the /api/users route mirrors
+  # its GET requests to, standing in for a new version under test (see
+  # README.md, "Request mirroring"). Only the gateway talks to it.
+  shadow-backend:
+    build:
+      context: ./mockbackend
+    restart: unless-stopped
+    expose:
+      - "9000"
+    environment:
+      INTROSPECTION_CLIENT_ID: gatekeeper
+      INTROSPECTION_CLIENT_SECRET: ${GATEKEEPER_INTROSPECTION_SECRET:-gatekeeper-demo-secret}
+
   # The example gRPC backend behind the gateway's echo.v1.Echo route:
   # plaintext HTTP/2 on the compose network only.
   grpc-echo:
@@ -69,6 +82,8 @@ services:
       redis:
         condition: service_healthy
       mock-backend:
+        condition: service_started
+      shadow-backend:
         condition: service_started
       grpc-echo:
         condition: service_started

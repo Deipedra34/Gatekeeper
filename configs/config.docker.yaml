@@ -91,6 +91,20 @@ routes:
     ws_max_connections_per_client: 10
   - path_prefix: "/api/users"
     target: "http://mock-backend:9000"
+    # Every GET is also sent, fire-and-forget, to the shadow backend (a
+    # second copy of the mock backend standing in for a new version), and
+    # its answers are compared with the primary's. Mismatches show up in
+    # /metrics and, on the admin API, at /admin/v1/mirror/api%2Fusers/diffs.
+    # See README.md, "Request mirroring".
+    mirror:
+      enabled: true
+      backends: [{target: "http://shadow-backend:9000"}]
+      sample_percent: 100
+      timeout: 2s
+      compare:
+        enabled: true
+        body: json
+        ignore_fields: [timestamp, request_id]
   # Needs a bearer token the mock backend issued, with the demo:read
   # scope (see README.md, "OAuth2 token introspection"):
   #   TOKEN=$(curl -s -X POST localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" -d '{"sub":"alice","scope":"demo:read"}' | jq -r .access_token)
