@@ -69,13 +69,19 @@ type HeaderPolicy struct {
 	// credentials are extra credential headers by canonical name: the
 	// gateway's API key header, whatever it's called.
 	credentials map[string]bool
+	// exclude are the route's exclude_headers, by canonical name: never
+	// copied, credentials forwarded or not.
+	exclude map[string]bool
 }
 
-// NewHeaderPolicy returns the policy for a route: credentials are
-// stripped unless forwardCredentials is set, and extraCredentials (the
-// API key header, say) count as credentials too.
-func NewHeaderPolicy(forwardCredentials bool, extraCredentials ...string) HeaderPolicy {
-	p := HeaderPolicy{forwardCredentials: forwardCredentials, credentials: map[string]bool{}}
+// NewHeaderPolicy returns the policy for a route: exclude are never
+// copied, credentials are stripped unless forwardCredentials is set, and
+// extraCredentials (the API key header, say) count as credentials too.
+func NewHeaderPolicy(exclude []string, forwardCredentials bool, extraCredentials ...string) HeaderPolicy {
+	p := HeaderPolicy{forwardCredentials: forwardCredentials, credentials: map[string]bool{}, exclude: map[string]bool{}}
+	for _, h := range exclude {
+		p.exclude[http.CanonicalHeaderKey(h)] = true
+	}
 	for _, h := range extraCredentials {
 		if h != "" {
 			p.credentials[http.CanonicalHeaderKey(h)] = true
@@ -100,7 +106,7 @@ func (p HeaderPolicy) Copy(src http.Header) http.Header {
 
 func (p HeaderPolicy) drop(name string) bool {
 	canonical := http.CanonicalHeaderKey(name)
-	if hopHeaders[canonical] {
+	if hopHeaders[canonical] || p.exclude[canonical] {
 		return true
 	}
 	if p.forwardCredentials {
