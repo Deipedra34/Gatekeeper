@@ -283,6 +283,10 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	mc.mu.Lock()
 	snap, forwarded := mc.snapshot, mc.forwarded
+	primary := mc.primary
+	if mc.faulted {
+		primary = nil // an injected fault's answer, not the backend's
+	}
 	mc.mu.Unlock()
 	if !forwarded || snap == nil {
 		return // never reached a primary backend, or too big to mirror
@@ -291,7 +295,7 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	variant := mc.variant
 	pool, guard := mr.state.Pool(), mr.state.Guard()
 	queued := pool.Submit(func(ctx context.Context) {
-		r.runMirror(ctx, rt.label, mr, snap, variant)
+		r.runMirror(ctx, rt.label, mr, snap, variant, primary)
 	})
 	switch {
 	case queued:
@@ -342,13 +346,17 @@ func (o mirrorOutcome) timedOut() bool { return errors.Is(o.err, context.Deadlin
 // client's response is done, or the client goes away — never cancels a
 // mirrored request. The mirror's own timeout bounds it instead, from
 // sending it to the end of its response body.
-func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, snap *mirror.Snapshot, variant string) {
+//
+// primary is the primary backend's response, on a route that compares;
+// nil when there's nothing to compare with.
+func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, snap *mirror.Snapshot, variant string, primary *mirror.Response) {
 	if ctx.Err() != nil {
 		return // shutting down
 	}
 	ctx, cancel := context.WithTimeout(ctx, mr.timeout)
 	defer cancel()
-	req := snap.Request(ctx, mirror.NewID(), mr.hostOverride)
+	id := mirror.NewID()
+	req := snap.Request(ctx, id, mr.hostOverride)
 	b, err := mr.shadows.Pick(req, nil, nil)
 	if err != nil {
 		return // every shadow backend's circuit is open
@@ -379,11 +387,45 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 		return
 	}
 	out.status = resp.StatusCode
-	_, err = io.CopyN(io.Discard, resp.Body, mirrorDrainLimit)
-	_ = resp.Body.Close()
-	if err != nil && !errors.Is(err, io.EOF) {
-		out.err = mirrorError(ctx, err)
+	if mr.comparer == nil || primary == nil {
+		_, err = io.CopyN(io.Discard, resp.Body, mirrorDrainLimit)
+		_ = resp.Body.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			out.err = mirrorError(ctx, err)
+		}
+		return
 	}
+
+	limit := mr.comparer.MaxBody()
+	body, size, truncated, err := mirror.ReadCapped(io.LimitReader(resp.Body, limit+1), limit)
+	_ = resp.Body.Close()
+	if err != nil {
+		out.err = mirrorError(ctx, err)
+		return // a body cut short can't be compared
+	}
+	if truncated && resp.ContentLength > size {
+		size = resp.ContentLength
+	}
+	shadow := &mirror.Response{
+		Status: resp.StatusCode, Header: resp.Header, Body: body,
+		Size: size, Truncated: truncated, Latency: out.latency,
+	}
+	r.compareMirror(label, mr, snap, id, out.backend, variant, primary, shadow)
+}
+
+// compareMirror compares a mirrored response with the primary's, counts
+// the outcome, and keeps a redacted record of a mismatch.
+func (r *Router) compareMirror(label string, mr *mirrorRoute, snap *mirror.Snapshot, id, backend, variant string, primary, shadow *mirror.Response) {
+	res := mr.comparer.Compare(primary, shadow)
+	mr.state.CountCompare(res)
+	if res.Match() {
+		return
+	}
+	d := mirror.NewDiff(mirror.DiffInfo{
+		MirrorID: id, Route: label, Backend: backend, Variant: variant,
+		Method: snap.Method, Path: snap.URL.Path,
+	}, primary, shadow, res)
+	mr.state.Diffs().Add(d)
 }
 
 // mirrorError is err, from a mirrored request under ctx, as a timeout
