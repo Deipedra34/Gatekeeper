@@ -43,6 +43,15 @@ const (
 	maxMirrorIgnoreFields     = 64
 )
 
+// Mirror auto_disable defaults.
+const (
+	DefaultMirrorAutoDisableErrorRate   = 50.0
+	DefaultMirrorAutoDisableDropRate    = 50.0
+	DefaultMirrorAutoDisableMinRequests = 20
+	DefaultMirrorAutoDisableWindow      = time.Minute
+	DefaultMirrorAutoDisableCooldown    = 5 * time.Minute
+)
+
 // safeMirrorMethods are the methods that may be mirrored without
 // allow_unsafe_methods: RFC 9110's safe methods, which a well-behaved
 // backend never changes state for. Every other method — POST, PUT,
@@ -141,6 +150,11 @@ type RouteMirror struct {
 	// mirrored responses beyond their status.
 	Compare *MirrorCompare `yaml:"compare,omitempty"`
 
+	// AutoDisable pauses the route's mirroring for a while when too many
+	// mirrored requests fail or are dropped. Nil (the default) never
+	// pauses it; the circuit breaker still protects each shadow backend.
+	AutoDisable *MirrorAutoDisable `yaml:"auto_disable,omitempty"`
+
 	// CircuitBreaker is the shadow backends' own circuit breaker, one per
 	// shadow backend: a broken shadow backend stops getting mirrored
 	// requests for open_duration, then gets a trial one. It shares
@@ -192,6 +206,79 @@ type MirrorCompare struct {
 	// LogMismatches logs a redacted one-line summary of each mismatch,
 	// rate limited. Defaults to true.
 	LogMismatches *bool `yaml:"log_mismatches,omitempty"`
+}
+
+// MirrorAutoDisable pauses a route's mirroring when, over one window,
+// the share of mirrored requests that failed or timed out, or the share
+// dropped because the queue was full, reaches its threshold. Mirroring
+// resumes by itself after the cooldown. A pause is logged, and shown in
+// gatekeeper_mirror_auto_disabled.
+type MirrorAutoDisable struct {
+	// Enabled turns the guard on. Defaults to false.
+	Enabled bool `yaml:"enabled"`
+
+	// ErrorRatePercent is the share of mirrored requests sent in a window
+	// that failed (an error, a timeout, or a 5xx) that pauses mirroring.
+	// Defaults to 50.
+	ErrorRatePercent float64 `yaml:"error_rate_percent,omitempty"`
+
+	// DropRatePercent is the share of requests chosen for mirroring in a
+	// window that were dropped because the queue was full that pauses
+	// mirroring. Defaults to 50.
+	DropRatePercent float64 `yaml:"drop_rate_percent,omitempty"`
+
+	// MinRequests is how many requests a window needs before the rates
+	// are judged, so a couple of early failures can't pause mirroring.
+	// Defaults to 20.
+	MinRequests int `yaml:"min_requests,omitempty"`
+
+	// Window is how long rates are measured over. Defaults to 1m.
+	Window Duration `yaml:"window,omitempty"`
+
+	// Cooldown is how long mirroring stays paused. Defaults to 5m.
+	Cooldown Duration `yaml:"cooldown,omitempty"`
+}
+
+// AutoDisableEnabled reports whether the auto_disable guard is on.
+func (m RouteMirror) AutoDisableEnabled() bool {
+	return m.AutoDisable != nil && m.AutoDisable.Enabled
+}
+
+func (a *MirrorAutoDisable) applyDefaults() {
+	if a.ErrorRatePercent == 0 {
+		a.ErrorRatePercent = DefaultMirrorAutoDisableErrorRate
+	}
+	if a.DropRatePercent == 0 {
+		a.DropRatePercent = DefaultMirrorAutoDisableDropRate
+	}
+	if a.MinRequests == 0 {
+		a.MinRequests = DefaultMirrorAutoDisableMinRequests
+	}
+	if a.Window.Duration == 0 {
+		a.Window.Duration = DefaultMirrorAutoDisableWindow
+	}
+	if a.Cooldown.Duration == 0 {
+		a.Cooldown.Duration = DefaultMirrorAutoDisableCooldown
+	}
+}
+
+func (a *MirrorAutoDisable) validate(where string) error {
+	if a.ErrorRatePercent <= 0 || a.ErrorRatePercent > 100 {
+		return fmt.Errorf("%s.error_rate_percent must be > 0 and at most 100", where)
+	}
+	if a.DropRatePercent <= 0 || a.DropRatePercent > 100 {
+		return fmt.Errorf("%s.drop_rate_percent must be > 0 and at most 100", where)
+	}
+	if a.MinRequests < 1 {
+		return fmt.Errorf("%s.min_requests must be >= 1", where)
+	}
+	if a.Window.Duration <= 0 {
+		return fmt.Errorf("%s.window must be > 0", where)
+	}
+	if a.Cooldown.Duration <= 0 {
+		return fmt.Errorf("%s.cooldown must be > 0", where)
+	}
+	return nil
 }
 
 // CompareStatus reports whether status codes are compared.
@@ -375,6 +462,9 @@ func (m *RouteMirror) applyDefaults() {
 	if m.Compare != nil {
 		m.Compare.applyDefaults()
 	}
+	if m.AutoDisable != nil {
+		m.AutoDisable.applyDefaults()
+	}
 
 	cb := &m.CircuitBreaker
 	if cb.Enabled == nil {
@@ -521,6 +611,12 @@ func (m *RouteMirror) validate(where string, rt Route) error {
 
 	if m.Compare != nil {
 		if err := m.Compare.validate(where + ".compare"); err != nil {
+			return err
+		}
+	}
+
+	if m.AutoDisable != nil {
+		if err := m.AutoDisable.validate(where + ".auto_disable"); err != nil {
 			return err
 		}
 	}
