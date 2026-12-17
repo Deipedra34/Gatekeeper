@@ -903,12 +903,16 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	var mc *mirrorCall
 	if t.mirrored {
 		// The request as forwarded, transforms applied, and the body the
 		// retries replay: the mirror reads its own copy of these, so the
 		// primary's body is never read twice or held back for it.
-		if mc := mirrorCallFrom(req.Context()); mc != nil {
+		if mc = mirrorCallFrom(req.Context()); mc != nil {
 			mc.capture(req, bodyBytes)
+			if _, ok := fault.FromContext(req.Context()); ok {
+				mc.markFaulted()
+			}
 		}
 	}
 
@@ -970,6 +974,10 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			release()
 		}
 
+		var attemptStart time.Time
+		if mc != nil {
+			attemptStart = time.Now()
+		}
 		resp, rtErr = t.roundTrip(attemptReq, b)
 		last := attempt == maxAttempts
 
@@ -1008,6 +1016,9 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// returns, so the attempt's context — its span, and its claim on
 		// the backend — must stay alive until then.
 		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, finish: finish, span: span}
+		if mc != nil && mc.route.comparer != nil {
+			resp.Body = mc.capturePrimary(resp, time.Since(attemptStart))
+		}
 		t.report(b, !isRetryableStatus(resp.StatusCode))
 		t.recordOutcome(resp.StatusCode < 500)
 		return resp, nil

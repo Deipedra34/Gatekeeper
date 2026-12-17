@@ -69,6 +69,10 @@ type mirrorRoute struct {
 	// variants, on a split route, are the variants whose requests are
 	// mirrored; nil mirrors them whichever variant served them.
 	variants map[string]bool
+
+	// comparer compares mirrored responses with the primary's; nil when
+	// the route doesn't compare them.
+	comparer *mirror.Comparer
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -86,6 +90,7 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		sampler:      mirror.NewSampler(cfg.EffectiveSamplePercent()),
 		hostOverride: cfg.HostOverride,
 		timeout:      cfg.Timeout.Duration,
+		comparer:     mirror.NewComparer(cfg.Compare),
 	}
 	for _, m := range cfg.EffectiveMethods() {
 		mr.methods[m] = true
@@ -173,6 +178,12 @@ type mirrorCall struct {
 	snapshot  *mirror.Snapshot
 	skip      string
 	forwarded bool
+	// primary is the primary backend's response, kept for comparing on a
+	// route that compares; nil until its body is closed, and when the
+	// primary failed. faulted is set when a fault was injected into the
+	// request, whose primary response then isn't the backend's to compare.
+	primary *mirror.Response
+	faulted bool
 }
 
 type mirrorCallKey struct{}
@@ -202,6 +213,28 @@ func (mc *mirrorCall) capture(req *http.Request, body []byte) {
 		return
 	}
 	mc.snapshot = mirror.NewSnapshot(req, body, mc.route.headers)
+}
+
+// capturePrimary keeps what the comparison needs of resp, the primary
+// backend's response, which took latency to arrive: its status and
+// headers now, and a capped copy of its body as the reverse proxy streams
+// it to the client. It returns the body to stream in resp.Body's place.
+func (mc *mirrorCall) capturePrimary(resp *http.Response, latency time.Duration) io.ReadCloser {
+	status, header := resp.StatusCode, resp.Header.Clone()
+	return mirror.CaptureBody(resp.Body, mc.route.comparer.MaxBody(), func(kept []byte, size int64, truncated bool) {
+		mc.mu.Lock()
+		mc.primary = &mirror.Response{
+			Status: status, Header: header, Body: kept, Size: size, Truncated: truncated, Latency: latency,
+		}
+		mc.mu.Unlock()
+	})
+}
+
+// markFaulted records that a fault was injected into the request.
+func (mc *mirrorCall) markFaulted() {
+	mc.mu.Lock()
+	mc.faulted = true
+	mc.mu.Unlock()
 }
 
 // markForwarded records that an attempt really went to a primary

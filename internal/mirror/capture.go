@@ -59,7 +59,8 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 // proxy streams it to the client, up to limit bytes are kept on the side.
 // The client's copy is untouched and isn't held back: bytes are recorded
 // as they pass. done is called once, when the body is closed, with what
-// was kept.
+// was kept; a body closed before its end (the client went away) counts
+// as truncated, since what was kept isn't the whole of it.
 func CaptureBody(body io.ReadCloser, limit int64, done func(kept []byte, size int64, truncated bool)) io.ReadCloser {
 	return &captureBody{ReadCloser: body, w: cappedWriter{limit: limit}, done: done}
 }
@@ -68,6 +69,7 @@ type captureBody struct {
 	io.ReadCloser
 	w    cappedWriter
 	size int64
+	eof  bool
 	once sync.Once
 	done func([]byte, int64, bool)
 }
@@ -78,11 +80,14 @@ func (c *captureBody) Read(p []byte) (int, error) {
 		c.size += int64(n)
 		_, _ = c.w.Write(p[:n])
 	}
+	if err == io.EOF {
+		c.eof = true
+	}
 	return n, err
 }
 
 func (c *captureBody) Close() error {
 	err := c.ReadCloser.Close()
-	c.once.Do(func() { c.done(c.w.buf, c.size, c.w.truncated) })
+	c.once.Do(func() { c.done(c.w.buf, c.size, c.w.truncated || !c.eof) })
 	return err
 }
