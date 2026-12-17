@@ -340,6 +340,9 @@ func (r *Router) neverMirrored(req *http.Request) bool {
 	})
 }
 
+// errMirrorPanic is the outcome of a mirrored request that panicked.
+var errMirrorPanic = errors.New("proxy: mirrored request panicked")
+
 // mirrorOutcome is what became of one mirrored request.
 type mirrorOutcome struct {
 	backend string
@@ -403,14 +406,23 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	var out mirrorOutcome
 	out.backend = b.Label()
 	span.SetAttributes(tracing.AttrBackend.String(out.backend))
-	defer func() { traceMirrorOutcome(span, out) }()
-	// Deferred, so even a panic reports the attempt — to the auto_disable
-	// guard, and to the breaker, freeing its Half-Open trial slot.
+	// Deferred, so even a panic reports the attempt — as a failure — to
+	// the breaker, freeing its Half-Open trial slot, to the auto_disable
+	// guard, and on the span. The panic then goes on to the pool, which
+	// contains and logs it.
 	defer func() {
+		v := recover()
+		if v != nil {
+			out.err = errMirrorPanic
+		}
 		if cb != nil {
 			cb.Report(!out.failed())
 		}
 		mr.state.Guard().RecordResult(out.failed())
+		traceMirrorOutcome(span, out)
+		if v != nil {
+			panic(v)
+		}
 	}()
 	rewriteToBackend(req, b.Target())
 	tracing.Inject(ctx, req.Header)
