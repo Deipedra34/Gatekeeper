@@ -26,7 +26,8 @@ const redacted = "[REDACTED]"
 //   - fault_injection.match.clients.api_keys become their fingerprints,
 //     and match.header.value becomes "[REDACTED]" when the header looks
 //     like a credential;
-//   - credentials embedded in backend or collector URLs are dropped.
+//   - credentials embedded in backend, shadow backend, or collector URLs
+//     are dropped.
 //
 // Then, as a safety net, any other string anywhere in the tree that
 // contains one of those secrets is replaced too. File paths (TLS keys,
@@ -89,6 +90,15 @@ func redactedConfig(cfg *config.Config) (map[string]any, error) {
 				}
 			}
 			secrets = append(secrets, redactTransformValues(m)...)
+			if mirror, ok := m["mirror"].(map[string]any); ok {
+				if backends, ok := mirror["backends"].([]any); ok {
+					for _, b := range backends {
+						if bm, ok := b.(map[string]any); ok {
+							stripURLCredentials(bm, "target")
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, rt := range cfg.Routes {
