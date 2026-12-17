@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -56,6 +57,9 @@ type mirrorRoute struct {
 	methods      map[string]bool
 	sampler      mirror.Sampler
 	hostOverride string
+
+	// timeout bounds each mirrored request, response body included.
+	timeout time.Duration
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -72,6 +76,7 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		methods:      map[string]bool{},
 		sampler:      mirror.NewSampler(cfg.EffectiveSamplePercent()),
 		hostOverride: cfg.HostOverride,
+		timeout:      cfg.Timeout.Duration,
 	}
 	for _, m := range cfg.EffectiveMethods() {
 		mr.methods[m] = true
@@ -243,12 +248,21 @@ type mirrorOutcome struct {
 // an error, a timeout, or a 5xx.
 func (o mirrorOutcome) failed() bool { return o.err != nil || o.status >= 500 }
 
+// timedOut reports whether the mirrored request ran out of its timeout.
+func (o mirrorOutcome) timedOut() bool { return errors.Is(o.err, context.DeadlineExceeded) }
+
 // runMirror sends one mirrored request to a shadow backend, on a worker
-// of the route's pool. ctx is the pool's, never the client's request's.
+// of the route's pool. ctx is the pool's, cancelled only when the
+// gateway shuts down: the client's request context — which ends when the
+// client's response is done, or the client goes away — never cancels a
+// mirrored request. The mirror's own timeout bounds it instead, from
+// sending it to the end of its response body.
 func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, snap *mirror.Snapshot, variant string) {
 	if ctx.Err() != nil {
 		return // shutting down
 	}
+	ctx, cancel := context.WithTimeout(ctx, mr.timeout)
+	defer cancel()
 	req := snap.Request(ctx, mirror.NewID(), mr.hostOverride)
 	b, err := mr.shadows.Pick(req, nil, nil)
 	if err != nil {
@@ -273,10 +287,22 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	resp, err := b.Settings().Transport.RoundTrip(req)
 	out.latency = time.Since(start)
 	if err != nil {
-		out.err = err
+		out.err = mirrorError(ctx, err)
 		return
 	}
 	out.status = resp.StatusCode
-	_, _ = io.CopyN(io.Discard, resp.Body, mirrorDrainLimit)
+	_, err = io.CopyN(io.Discard, resp.Body, mirrorDrainLimit)
 	_ = resp.Body.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		out.err = mirrorError(ctx, err)
+	}
+}
+
+// mirrorError is err, from a mirrored request under ctx, as a timeout
+// when the mirror's timeout is what ended it.
+func mirrorError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+	}
+	return err
 }
