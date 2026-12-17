@@ -226,6 +226,9 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 	if r.mirrors == nil {
 		r.mirrors = mirror.NewHub(log.Default())
 		r.ownMirrors = true
+		if m != nil {
+			m.SetMirrorSource(r.mirrors.States)
+		}
 	}
 	var prevSet *lb.Set
 	if r.prev != nil {

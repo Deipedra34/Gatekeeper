@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -281,7 +282,9 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 		return req, nil
 	}
 	if mr.state.Guard().Paused() {
-		return req, nil // auto_disable tripped: paused until its cooldown ends
+		// auto_disable tripped: paused until its cooldown ends.
+		r.recordMirrorDrop(rt.label, mirrorDropAutoDisabled)
+		return req, nil
 	}
 	mc := &mirrorCall{route: mr, variant: rt.variant}
 	// Only the request's span is kept, for the mirror span to start from:
@@ -302,8 +305,14 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 		primary = nil // an injected fault's answer, not the backend's
 	}
 	mc.mu.Unlock()
-	if !forwarded || snap == nil {
-		return // never reached a primary backend, or too big to mirror
+	if !forwarded {
+		return // never reached a primary backend
+	}
+	if snap == nil {
+		if mc.skip != "" {
+			r.recordMirrorDrop(rt.label, mc.skip)
+		}
+		return
 	}
 	mr := mc.route
 	variant, traceCtx := mc.variant, mc.trace
@@ -315,9 +324,60 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	case queued:
 		guard.RecordQueued()
 		trace.SpanFromContext(traceCtx).SetAttributes(tracing.AttrMirror.Bool(true))
-	case !pool.Closed():
-		guard.RecordDropped() // the queue was full
+	case pool.Closed():
+		r.recordMirrorDrop(rt.label, mirrorDropShutdown)
+	default:
+		guard.RecordDropped()
+		r.recordMirrorDrop(rt.label, mirrorDropQueueFull)
 	}
+}
+
+// recordMirrorDrop counts a request chosen for mirroring that wasn't sent.
+func (r *Router) recordMirrorDrop(label, reason string) {
+	if r.metrics != nil {
+		r.metrics.MirrorDropped.WithLabelValues(label, reason).Inc()
+	}
+}
+
+// recordMirrorOutcome counts a mirrored request sent to backend.
+func (r *Router) recordMirrorOutcome(label string, out mirrorOutcome) {
+	m := r.metrics
+	if m == nil {
+		return
+	}
+	m.MirrorRequests.WithLabelValues(label, out.backend).Inc()
+	switch {
+	case errors.Is(out.err, errMirrorPanic):
+		m.MirrorFailures.WithLabelValues(label, out.backend, "panic").Inc()
+	case out.timedOut():
+		m.MirrorFailures.WithLabelValues(label, out.backend, "timeout").Inc()
+	case out.status == 0 && out.err != nil:
+		m.MirrorFailures.WithLabelValues(label, out.backend, "error").Inc()
+	}
+	if out.status != 0 {
+		m.MirrorResponses.WithLabelValues(label, out.backend, strconv.Itoa(out.status)).Inc()
+		m.MirrorDuration.WithLabelValues(label, out.backend).Observe(out.latency.Seconds())
+	}
+}
+
+// recordMirrorCompare counts a comparison's outcome.
+func (r *Router) recordMirrorCompare(label string, res mirror.Result) {
+	m := r.metrics
+	if m == nil {
+		return
+	}
+	switch {
+	case res.Skipped():
+		m.MirrorCompare.WithLabelValues(label, "skipped").Inc()
+	case res.Match():
+		m.MirrorCompare.WithLabelValues(label, "match").Inc()
+	default:
+		m.MirrorCompare.WithLabelValues(label, "mismatch").Inc()
+		for _, reason := range res.Reasons {
+			m.MirrorMismatches.WithLabelValues(label, reason).Inc()
+		}
+	}
+	m.MirrorLatencyDifference.WithLabelValues(label).Observe(res.LatencyDelta.Seconds())
 }
 
 // neverMirrored reports whether req is one no route mirrors, whatever
@@ -369,7 +429,8 @@ func (o mirrorOutcome) timedOut() bool { return errors.Is(o.err, context.Deadlin
 // nil when there's nothing to compare with.
 func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, snap *mirror.Snapshot, variant string, primary *mirror.Response) {
 	if ctx.Err() != nil {
-		return // shutting down
+		r.recordMirrorDrop(label, mirrorDropShutdown)
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, mr.timeout)
 	defer cancel()
@@ -395,12 +456,15 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	req := snap.Request(ctx, id, mr.hostOverride)
 	b, err := mr.shadows.Pick(req, nil, nil)
 	if err != nil {
+		// Every shadow backend's circuit is open.
 		span.SetAttributes(tracing.AttrErrorType.String(mirrorDropCircuitOpen))
-		return // every shadow backend's circuit is open
+		r.recordMirrorDrop(label, mirrorDropCircuitOpen)
+		return
 	}
 	cb := b.Breaker()
 	if cb != nil && !cb.Allow() {
 		span.SetAttributes(tracing.AttrErrorType.String(mirrorDropCircuitOpen))
+		r.recordMirrorDrop(label, mirrorDropCircuitOpen)
 		return
 	}
 	var out mirrorOutcome
@@ -420,6 +484,7 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 		}
 		mr.state.Guard().RecordResult(out.failed())
 		traceMirrorOutcome(span, out)
+		r.recordMirrorOutcome(label, out)
 		if v != nil {
 			panic(v)
 		}
@@ -468,6 +533,7 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 func (r *Router) compareMirror(label string, mr *mirrorRoute, snap *mirror.Snapshot, id, backend, variant string, primary, shadow *mirror.Response) {
 	res := mr.comparer.Compare(primary, shadow)
 	mr.state.CountCompare(res)
+	r.recordMirrorCompare(label, res)
 	if res.Match() {
 		return
 	}

@@ -12,6 +12,7 @@ import (
 	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/metrics"
 )
 
 // retireGrace is added to a route's mirror timeout to bound how long a
@@ -310,6 +311,30 @@ func (h *Hub) Routes() []*RouteState {
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].label < out[j].label })
+	return out
+}
+
+// States returns the live mirroring routes' state for /metrics: queue
+// depth, mirrored requests in flight, whether auto_disable has paused
+// mirroring, and each shadow backend's circuit breaker.
+func (h *Hub) States() []metrics.MirrorState {
+	routes := h.Routes()
+	out := make([]metrics.MirrorState, 0, len(routes))
+	for _, s := range routes {
+		st := metrics.MirrorState{
+			Route:        s.label,
+			QueueDepth:   s.pool.Depth(),
+			InFlight:     s.pool.Running(),
+			AutoDisabled: s.guard.Paused(),
+		}
+		s.breakersMu.Lock()
+		for _, b := range s.breakers {
+			st.Breakers = append(st.Breakers, metrics.MirrorBreaker{Backend: b.target, State: int(b.cb.State())})
+		}
+		s.breakersMu.Unlock()
+		sort.Slice(st.Breakers, func(i, j int) bool { return st.Breakers[i].Backend < st.Breakers[j].Backend })
+		out = append(out, st)
+	}
 	return out
 }
 

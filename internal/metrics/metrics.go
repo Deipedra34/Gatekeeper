@@ -4,7 +4,7 @@
 // latency, authentication successes/failures by method, WebSocket
 // connection activity per route, TLS handshake/certificate state, and
 // traffic split variants' requests, errors, latency, and weights, and
-// OpenAPI request validation results.
+// OpenAPI request validation results, and request mirroring.
 package metrics
 
 import (
@@ -264,8 +264,101 @@ type Metrics struct {
 	// them to their final status, by route, service, and method.
 	GRPCDuration *prometheus.HistogramVec
 
+	// MirrorRequests counts mirrored requests sent to a shadow backend,
+	// by route and shadow backend.
+	MirrorRequests *prometheus.CounterVec
+
+	// MirrorDropped counts requests chosen for mirroring that weren't
+	// sent, by route and reason: "queue_full" (the route's mirror queue
+	// was full), "body_too_large" (over max_body_bytes), "auto_disabled"
+	// (mirroring was paused), "circuit_open" (every shadow backend's
+	// circuit was open), or "shutdown".
+	MirrorDropped *prometheus.CounterVec
+
+	// MirrorFailures counts mirrored requests that got no response, by
+	// route, shadow backend, and reason: "error", "timeout", or "panic".
+	MirrorFailures *prometheus.CounterVec
+
+	// MirrorResponses counts shadow backends' responses, by route, shadow
+	// backend, and status code, and MirrorDuration is how long they took
+	// to arrive.
+	MirrorResponses *prometheus.CounterVec
+	MirrorDuration  *prometheus.HistogramVec
+
+	// MirrorCompare counts comparisons of mirrored responses with the
+	// primary's, by route and result: "match", "mismatch", or "skipped"
+	// (nothing compared differed, but the bodies couldn't be compared).
+	// MirrorMismatches counts mismatches by route and reason: "status",
+	// "header", "body", or "latency"; one with several counts for each.
+	MirrorCompare    *prometheus.CounterVec
+	MirrorMismatches *prometheus.CounterVec
+
+	// MirrorLatencyDifference is each compared mirrored response's
+	// latency minus the primary's, by route: positive when the shadow
+	// backend was slower.
+	MirrorLatencyDifference *prometheus.HistogramVec
+
+	mirrors *mirrorCollector
+
 	backends *backendCollector
 }
+
+// MirrorState is a mirroring route's live state, for /metrics.
+type MirrorState struct {
+	Route        string
+	QueueDepth   int
+	InFlight     int
+	AutoDisabled bool
+	Breakers     []MirrorBreaker
+}
+
+// MirrorBreaker is a shadow backend's circuit breaker state: 0 (closed),
+// 1 (open), 2 (half-open).
+type MirrorBreaker struct {
+	Backend string
+	State   int
+}
+
+// mirrorCollector reports, at scrape time, each mirroring route's queue
+// depth, mirrored requests in flight, auto_disable state, and shadow
+// backends' circuit breaker states.
+type mirrorCollector struct {
+	queue, inFlight, disabled, breaker *prometheus.Desc
+	source                             atomic.Pointer[func() []MirrorState]
+}
+
+func (c *mirrorCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.queue
+	ch <- c.inFlight
+	ch <- c.disabled
+	ch <- c.breaker
+}
+
+func (c *mirrorCollector) Collect(ch chan<- prometheus.Metric) {
+	src := c.source.Load()
+	if src == nil {
+		return
+	}
+	for _, s := range (*src)() {
+		ch <- prometheus.MustNewConstMetric(c.queue, prometheus.GaugeValue, float64(s.QueueDepth), s.Route)
+		ch <- prometheus.MustNewConstMetric(c.inFlight, prometheus.GaugeValue, float64(s.InFlight), s.Route)
+		ch <- prometheus.MustNewConstMetric(c.disabled, prometheus.GaugeValue, boolValue(s.AutoDisabled), s.Route)
+		for _, b := range s.Breakers {
+			ch <- prometheus.MustNewConstMetric(c.breaker, prometheus.GaugeValue, float64(b.State), s.Route, b.Backend)
+		}
+	}
+}
+
+// SetMirrorSource tells /metrics where to read the mirroring routes'
+// live state.
+func (m *Metrics) SetMirrorSource(src func() []MirrorState) {
+	m.mirrors.source.Store(&src)
+}
+
+// MirrorStateCollector is the collector behind gatekeeper_mirror_queue_depth,
+// gatekeeper_mirror_in_flight, gatekeeper_mirror_auto_disabled, and
+// gatekeeper_mirror_circuit_breaker_state, exposed for tests.
+func (m *Metrics) MirrorStateCollector() prometheus.Collector { return m.mirrors }
 
 // introspectionBreakerCollector reports the introspection endpoint's
 // circuit breaker state at scrape time.
@@ -770,6 +863,50 @@ func New() *Metrics {
 			Help:    "Duration of gRPC calls on gRPC routes, by route, service, and method.",
 			Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800, 3600},
 		}, []string{"route", "service", "method"}),
+		MirrorRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_requests_total",
+			Help: "Total number of mirrored requests sent to a shadow backend, by route and shadow backend.",
+		}, []string{"route", "backend"}),
+		MirrorDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_dropped_total",
+			Help: "Total number of requests chosen for mirroring that weren't sent, by route and reason (queue_full, body_too_large, auto_disabled, circuit_open, shutdown).",
+		}, []string{"route", "reason"}),
+		MirrorFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_failures_total",
+			Help: "Total number of mirrored requests that got no response, by route, shadow backend, and reason (error, timeout, panic).",
+		}, []string{"route", "backend", "reason"}),
+		MirrorResponses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_responses_total",
+			Help: "Total number of shadow backend responses to mirrored requests, by route, shadow backend, and status code.",
+		}, []string{"route", "backend", "code"}),
+		MirrorDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_mirror_duration_seconds",
+			Help:    "Time shadow backends took to answer mirrored requests, by route and shadow backend.",
+			Buckets: prometheus.DefBuckets,
+		}, []string{"route", "backend"}),
+		MirrorCompare: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_compare_total",
+			Help: "Total number of mirrored responses compared with the primary's, by route and result (match, mismatch, skipped).",
+		}, []string{"route", "result"}),
+		MirrorMismatches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_mirror_compare_mismatches_total",
+			Help: "Total number of mirrored responses that differed from the primary's, by route and reason (status, header, body, latency).",
+		}, []string{"route", "reason"}),
+		MirrorLatencyDifference: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_mirror_latency_difference_seconds",
+			Help:    "Compared mirrored responses' latency minus the primary's, by route; positive when the shadow backend was slower.",
+			Buckets: []float64{-1, -0.5, -0.25, -0.1, -0.05, -0.025, -0.01, 0, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
+		}, []string{"route"}),
+		mirrors: &mirrorCollector{
+			queue: prometheus.NewDesc("gatekeeper_mirror_queue_depth",
+				"Mirrored requests waiting for a worker, by route.", []string{"route"}, nil),
+			inFlight: prometheus.NewDesc("gatekeeper_mirror_in_flight",
+				"Mirrored requests being sent right now, by route.", []string{"route"}, nil),
+			disabled: prometheus.NewDesc("gatekeeper_mirror_auto_disabled",
+				"1 while a route's mirroring is paused by auto_disable, 0 otherwise.", []string{"route"}, nil),
+			breaker: prometheus.NewDesc("gatekeeper_mirror_circuit_breaker_state",
+				"Shadow backend circuit breaker state: 0=closed, 1=open, 2=half-open, by route and shadow backend.", []string{"route", "backend"}, nil),
+		},
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -836,6 +973,15 @@ func New() *Metrics {
 		m.GRPCMessagesSent,
 		m.GRPCBytes,
 		m.GRPCDuration,
+		m.MirrorRequests,
+		m.MirrorDropped,
+		m.MirrorFailures,
+		m.MirrorResponses,
+		m.MirrorDuration,
+		m.MirrorCompare,
+		m.MirrorMismatches,
+		m.MirrorLatencyDifference,
+		m.mirrors,
 		m.backends,
 		prometheus.NewGoCollector(),
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
