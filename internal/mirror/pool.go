@@ -116,6 +116,13 @@ func (p *Pool) Capacity() int { return cap(p.tasks) }
 // Running returns how many tasks workers are running right now.
 func (p *Pool) Running() int { return int(p.running.Load()) }
 
+// Closed reports whether the pool has stopped taking tasks.
+func (p *Pool) Closed() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.closed
+}
+
 // Panics returns how many tasks have panicked.
 func (p *Pool) Panics() uint64 { return p.panics.Load() }
 

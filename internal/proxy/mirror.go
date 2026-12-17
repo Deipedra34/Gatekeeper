@@ -236,6 +236,9 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 	if !mr.sampler.Sample() {
 		return req, nil
 	}
+	if mr.state.Guard().Paused() {
+		return req, nil // auto_disable tripped: paused until its cooldown ends
+	}
 	mc := &mirrorCall{route: mr, variant: rt.variant}
 	return withMirrorCall(req, mc), mc
 }
@@ -253,9 +256,16 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	}
 	mr := mc.route
 	variant := mc.variant
-	mr.state.Pool().Submit(func(ctx context.Context) {
+	pool, guard := mr.state.Pool(), mr.state.Guard()
+	queued := pool.Submit(func(ctx context.Context) {
 		r.runMirror(ctx, rt.label, mr, snap, variant)
 	})
+	switch {
+	case queued:
+		guard.RecordQueued()
+	case !pool.Closed():
+		guard.RecordDropped() // the queue was full
+	}
 }
 
 // neverMirrored reports whether req is one no route mirrors, whatever
@@ -316,11 +326,14 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	}
 	var out mirrorOutcome
 	out.backend = b.Label()
-	if cb != nil {
-		// Deferred, so even a panic reports the attempt and frees its
-		// Half-Open trial slot.
-		defer func() { cb.Report(!out.failed()) }()
-	}
+	// Deferred, so even a panic reports the attempt — to the auto_disable
+	// guard, and to the breaker, freeing its Half-Open trial slot.
+	defer func() {
+		if cb != nil {
+			cb.Report(!out.failed())
+		}
+		mr.state.Guard().RecordResult(out.failed())
+	}()
 	rewriteToBackend(req, b.Target())
 	release := b.Acquire()
 	defer release()
