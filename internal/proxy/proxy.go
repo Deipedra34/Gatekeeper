@@ -31,6 +31,7 @@ import (
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/metrics"
+	"gatekeeper/internal/mirror"
 	"gatekeeper/internal/split"
 	"gatekeeper/internal/tracing"
 	"gatekeeper/internal/transform"
@@ -97,6 +98,10 @@ type route struct {
 	// maxDecompressed caps gzip request bodies the route inflates; 0
 	// when it forwards request bodies as sent.
 	maxDecompressed int64
+
+	// mirror copies the route's requests to shadow backends; nil when it
+	// doesn't mirror (see mirror.go).
+	mirror *mirrorRoute
 }
 
 // Router dispatches requests to the backend whose route matches, based
@@ -132,6 +137,14 @@ type Router struct {
 
 	// grpcHub tracks gRPC calls in flight (see WithGRPCHub).
 	grpcHub *GRPCHub
+
+	// mirrors holds the mirroring routes' pools and state (see
+	// WithMirrorHub); ownMirrors is true when the router made it itself,
+	// and so shuts it down on Close. mirrorGen is this router's share of
+	// it.
+	mirrors    *mirror.Hub
+	ownMirrors bool
+	mirrorGen  *mirror.Generation
 }
 
 // Option customises a Router built by NewRouter.
@@ -210,11 +223,20 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			m.SetBackendSource(r.registry.Snapshot)
 		}
 	}
+	if r.mirrors == nil {
+		r.mirrors = mirror.NewHub(log.Default())
+		r.ownMirrors = true
+	}
 	var prevSet *lb.Set
 	if r.prev != nil {
 		prevSet = r.prev.backends
 	}
 	r.backends = lb.NewSet(r.registry, prevSet, log.Default())
+	gen := r.mirrors.Prepare()
+	fail := func() {
+		r.backends.Discard()
+		gen.Discard()
+	}
 
 	specs := map[string]*validation.Spec{}
 	for _, rt := range routes {
@@ -236,17 +258,22 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			pool, cacheTarget, err = r.buildPool(rt, label, m)
 		}
 		if err != nil {
-			r.backends.Discard()
+			fail()
 			return nil, err
 		}
 		reqT, respT, err := transform.Compile(rt, r.transformCfg)
 		if err != nil {
-			r.backends.Discard()
+			fail()
 			return nil, fmt.Errorf("proxy: route %s: transform: %w", label, err)
 		}
 		validator, err := r.buildValidator(rt, label, specs)
 		if err != nil {
-			r.backends.Discard()
+			fail()
+			return nil, err
+		}
+		mr, err := r.buildMirror(gen, rt, label)
+		if err != nil {
+			fail()
 			return nil, err
 		}
 		var validationStats *validation.Stats
@@ -279,11 +306,14 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			grpc:             newGRPCSettings(rt),
 			compression:      r.newCompressionPolicy(rt),
 			maxDecompressed:  maxDecompressedBytes(rt),
+			mirror:           mr,
 		})
 	}
 	r.specs = specs
+	r.mirrorGen = gen
 	if r.prev == nil {
 		r.backends.Activate()
+		gen.Activate()
 	}
 	r.prev = nil
 	return r, nil
@@ -348,11 +378,17 @@ func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*
 // Activate puts a router built WithPrevious into service: settings
 // staged for shared backends take effect and health checks start. Call
 // it right before swapping the router in.
-func (r *Router) Activate() { r.backends.Activate() }
+func (r *Router) Activate() {
+	r.backends.Activate()
+	r.mirrorGen.Activate()
+}
 
 // Discard abandons a router built WithPrevious that never went live
 // (the rest of a reload failed). Shared backends are left untouched.
-func (r *Router) Discard() { r.backends.Discard() }
+func (r *Router) Discard() {
+	r.backends.Discard()
+	r.mirrorGen.Discard()
+}
 
 // Retire takes the router out of service in favour of next: its health
 // checks stop, and every backend next doesn't share drains — it gets no
@@ -367,8 +403,19 @@ func (r *Router) Retire(next *Router) {
 }
 
 // Close stops the router's health checks and forgets its backends
-// (shutdown).
-func (r *Router) Close() { r.backends.Close() }
+// (shutdown). A router without WithMirrorHub also stops its mirrored
+// requests at once; with one, the hub's owner shuts them down.
+func (r *Router) Close() {
+	r.backends.Close()
+	if r.ownMirrors {
+		r.mirrors.Close()
+	}
+	for i := range r.routes {
+		if mr := r.routes[i].mirror; mr != nil {
+			mr.closeIdle()
+		}
+	}
+}
 
 // routeLabel identifies a route for metrics purposes: its path prefix,
 // or its host if it has no path prefix.
