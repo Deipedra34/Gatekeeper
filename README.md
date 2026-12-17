@@ -39,6 +39,7 @@ I built it as a reference implementation more than a one-off tool. All three rat
 - **OAuth2 token introspection.** An `introspection` auth mode checks opaque bearer tokens with an [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) endpoint (HTTP Basic over TLS, the secret from an env var or file), enforcing scopes (403 when one is missing), audience, issuer, and expiry. Answers are cached in memory or Redis by the token's SHA-256, never past its `exp`, with optional negative caching, and concurrent requests for one token share a single call. A circuit breaker, timeouts, a dedicated connection pool, and a per-IP call limit protect the authorization server; outages fail closed (503) unless `stale_while_error` is chosen. The identity and tier come from the response, and selected claims are forwarded as headers that clients can't spoof. Includes metrics, span attributes, rate-limited logs, Grafana panels, an admin endpoint, and a mock authorization server for the demo.
 - **OpenAPI request validation.** Optional per-route checks against an OpenAPI 3.x spec (YAML or JSON) with [kin-openapi](https://github.com/getkin/kin-openapi): the operation, path, query, and header parameters, and the JSON body, with types, required fields, enums, formats, bounds, and patterns. `enforce` mode answers invalid requests with a 400 (or 422) listing which fields failed, never echoing values, before they reach the cache, circuit breaker, or backend. `report_only` logs and counts them and forwards them anyway. Paths are matched after `strip_prefix` and `rewrite`, bodies are read within a size limit and restored intact, and nesting depth and validation time are bounded. Credentials are left to auth. Specs reload with the config, and an invalid one keeps the old. Includes metrics, a span attribute, rate-limited logs, Grafana panels, and an admin endpoint.
 - **Response compression.** Optional per-route gzip and brotli, negotiated from `Accept-Encoding` with q-values, with `Vary` appended, `Content-Length` dropped, and strong ETags made weak. Responses that are small, already encoded, of an incompressible type, marked `no-transform`, partial, streamed, or answers to HEAD and 304 are passed through, and so are WebSockets, gRPC, health checks, and metrics. The cache stores one uncompressed copy that serves every encoding. BREACH controls (`skip_paths`, `skip_when_authenticated`), optional inflation of gzip request bodies within a size limit, and metrics by route, algorithm, and skip reason, span attributes, a log field, and Grafana panels.
+- **Request mirroring.** Optional per-route shadowing of a sampled share of requests to other backends, fire-and-forget from a bounded worker pool after the client's response, with drops counted when the queue is full. Safe methods only unless `allow_unsafe_methods` (with a loud warning), credentials stripped unless `forward_credentials`, body size caps, mirror ID headers, and `host_override`. Rejected requests, cache hits, faults, WebSockets, gRPC, health checks, and metrics are never mirrored, and copies use no rate-limit tokens. Shadows get their own load balancer, circuit breaker, and `auto_disable` guard. Optional comparison of status, headers, and bodies (exact or JSON with `ignore_fields`) and latency, with redacted, rate-limited mismatch logs and an admin endpoint, plus metrics, a tracing span, a log field, and Grafana panels.
 - **Graceful degradation.** If Redis goes down — at startup or mid-run — Gatekeeper falls back to in-memory limiting and logs a warning instead of taking the gateway down with it.
 
 ## Installation
@@ -166,6 +167,7 @@ internal/split/        traffic splitting: stable hashing, sticky assignment, ove
 internal/fault/        fault injection: rules, targeting, percentages, exemptions, expiry, and the registry the router asks per request
 internal/validation/   OpenAPI request validation: spec loading, operation matching, parameter and body checks (kin-openapi), body limits, error bodies, counts
 internal/compression/  response compression: Accept-Encoding negotiation, pooled gzip/brotli encoders, the compressing response writer, request body inflation
+internal/mirror/       request mirroring: the bounded worker pool, sampling, request cloning and credential stripping, the auto_disable guard, response comparison (exact and JSON), redacted diff records, and the hub that keeps it all across reloads
 internal/admin/        the admin API: its own listener, token/mTLS auth, audit log, and the status/config/backends/cache/ratelimit endpoints
 internal/tracing/      OpenTelemetry setup (exporters, sampling, OTEL_* overrides), the server span, and span/propagation helpers
 internal/certgen/      throwaway CA / server / client certificate generation for tests and scripts/gencerts
@@ -2600,6 +2602,178 @@ GET /api/users 200 1.8ms 127.0.0.1:55963 encoding=br
 
 `reason` is one of the nine above, so labels stay bounded. With [tracing](#distributed-tracing) on, the server span of every request on a compressing route carries `http.response.compressed` (true or false), `http.response.encoding` (`gzip`, `br`, or `identity`), and `gatekeeper.compression.skip_reason` when it wasn't compressed. The [Grafana dashboard](#grafana-dashboard) has a **Response compression** row: compressed responses per second, skips by reason, bytes in and out, the ratio, and compression latency.
 
+## Request mirroring
+
+A route can mirror (shadow) a copy of its requests to one or more other backends, for example a new version you want to try on real traffic before any client depends on it. Mirroring is **fire-and-forget**: the copy is queued after the client's response is written and sent from a bounded worker pool with its own timeout, connections, load balancer, and circuit breaker. A slow, failing, missing, or panicking shadow never delays, fails, or changes the client's response. When the queue is full, the copy is dropped and counted, never waited for. It's off by default: **a route without a `mirror` section, or with `enabled: false`, is proxied exactly as before**, at the cost of one nil check per request. See [ADR 16](docs/adr/0016-request-mirroring.md) for the design and the credential defaults.
+
+> **Warning: mirroring POST, PUT, PATCH, or DELETE replays them.** Every mirrored order, payment, e-mail, webhook, or delete happens again on the shadow, unless the shadow writes to an isolated datastore or skips side effects for requests carrying `X-Gatekeeper-Mirror: true`. Only GET, HEAD, and OPTIONS are mirrored by default. Unsafe methods need `allow_unsafe_methods: true`, and the gateway logs a `WARNING` naming them at every start and reload.
+
+### Configuration
+
+Shadow a new version of a service, with the defaults (safe methods, every request, credentials stripped):
+
+```yaml
+routes:
+  - path_prefix: "/api/orders"
+    target: "http://orders-v1:8080"
+    mirror:
+      enabled: true
+      backends:
+        - target: "http://orders-v2:8080"   # same fields as a route's backends
+      # methods: [GET, HEAD, OPTIONS]      # default
+```
+
+Mirror 10% of requests, with tighter limits:
+
+```yaml
+    mirror:
+      enabled: true
+      backends: [{target: "http://orders-v2:8080"}]
+      sample_percent: 10        # 0-100, default 100
+      max_concurrent: 8         # worker goroutines, default 4
+      queue_size: 256           # waiting copies, default 64; beyond it, dropped
+      timeout: 2s               # per copy, default 5s
+      max_body_bytes: 65536     # larger request bodies aren't mirrored (default 1 MiB)
+      exclude_headers: [X-Debug]
+      host_override: orders-v2.internal
+```
+
+Compare responses as JSON, ignoring fields that always differ:
+
+```yaml
+    mirror:
+      enabled: true
+      backends: [{target: "http://orders-v2:8080"}]
+      compare:
+        enabled: true
+        status: true                         # default
+        headers: [Content-Type, Cache-Control]
+        body: json                           # exact (default), json, or none
+        ignore_fields: [timestamp, request_id, "items.*.etag"]
+        latency_threshold: 200ms             # a shadow this much slower is a mismatch
+        max_body_bytes: 65536                # default 64 KiB; larger bodies aren't compared
+        diff_buffer_size: 50                 # mismatches kept for the admin API
+        log_mismatches: true                 # redacted and rate limited
+      auto_disable:
+        enabled: true                        # pause while the shadow misbehaves
+        error_rate_percent: 50
+        drop_rate_percent: 50
+        min_requests: 20
+        window: 1m
+        cooldown: 5m
+```
+
+Mirror writes too, knowing they are replayed:
+
+```yaml
+    mirror:
+      enabled: true
+      backends: [{target: "http://orders-v2-sandbox:8080"}]
+      methods: [GET, POST, PUT]
+      allow_unsafe_methods: true   # required; logs a WARNING at start and reload
+```
+
+Other settings: `lb_strategy` and `backend_tls` for the shadow backends (as on a route), `forward_credentials` (below), `variants` (below), and `circuit_breaker` for the shadows' own breaker (`failure_threshold` 5 and `open_duration` 30s by default; `failure_threshold: 0` turns it off). Config refuses a mirror without backends, a shadow that is also the route's primary or a variant's target, `sample_percent` outside 0-100, an unknown or lower-case method or CONNECT, unsafe methods without `allow_unsafe_methods`, `max_concurrent` over 1024, `queue_size` over 100000, a `timeout` over 5m, `ignore_fields` without `body: json`, `variants` on a route without a traffic split, and mirroring on a gRPC route. A reload that fails these checks keeps the config in force.
+
+### What a copy carries
+
+- **The request as forwarded**: after request transforms, body decompression, and the traffic split, with the same path, query, and body the primary got. The body is the buffer the retry transport already keeps, so the primary's body is read once and never delayed. Bodies over `max_body_bytes`, streamed ones of unknown length included, aren't mirrored (`reason="body_too_large"`).
+- **No credentials** unless `forward_credentials: true` (which also logs a warning): `Authorization`, `Proxy-Authorization`, `Cookie`, the API key header, and headers whose names say they hold a token, secret, password, session, signature, or API key are stripped. `exclude_headers` removes more.
+- **`X-Gatekeeper-Mirror: true`** and **`X-Gatekeeper-Mirror-Id`**, a random ID that also appears in the comparison records and the mirror span. The primary never gets them.
+- `Host` is the primary's, or `host_override`.
+
+### What is never mirrored
+
+- Requests rejected by auth, access control, validation, or the rate limiter: they never reach a backend.
+- Cache hits, requests failed fast by an open circuit or with no healthy backend, and requests answered by an injected fault (abort or reset). A copy is sent only when an attempt really went to a primary backend. Faults are never applied to the copy.
+- WebSocket upgrades, gRPC calls, health check paths, the metrics path, and requests that already carry `X-Gatekeeper-Mirror` (so two gateways shadowing each other can't loop). The admin API has its own listener and never reaches the router.
+
+Copies never go through the middleware chain, so they use **no rate-limit tokens**, never read or fill the **cache**, and report nothing to the route's **circuit breakers** or **health checks**. Shadow backends aren't in any backend set, so they get no health checks and no `gatekeeper_backend_*` series.
+
+### With the rest of the gateway
+
+- **Load balancing**: several shadows are balanced with `lb_strategy`, each with its own breaker. While a shadow's breaker is open it gets no copies (`reason="circuit_open"`); after `open_duration` a trial copy decides.
+- **Traffic splitting**: copies are taken from every variant's requests by default, or only from the variants listed in `variants: [canary]`. Comparison records carry the variant.
+- **Compression**: the comparison reads the backends' bodies, inflating gzip ones; the client's response is compressed as usual.
+- **Tracing**: each copy gets a `mirror` client span, a child of the request's server span and linked to it, with `mirror=true`, the mirror ID, and the outcome. It's exported asynchronously and never adds to the request's latency. The server span gets `mirror=true` when a copy was queued, and the copy carries `traceparent` so the shadow joins the trace.
+- **Reloads** (`SIGHUP` or `POST /admin/v1/reload`): unchanged mirror settings keep the route's queue, workers, breakers, and diff buffer. Changed ones start a new pool, and the old one finishes its copies in flight in the background. Copies are never dropped by a reload.
+- **Shutdown** drains: the queues stop taking copies, the workers finish within the shutdown deadline, then whatever is left is cancelled.
+- **auto_disable** pauses a route's mirroring for `cooldown` when, within `window` and after `min_requests`, the shadows' error rate (errors, timeouts, and 5xx) or the queue's drop rate reaches its threshold. It logs a `WARNING` when it pauses and a line when it resumes, and `gatekeeper_mirror_auto_disabled` is 1 meanwhile.
+
+### Comparing responses
+
+With `compare.enabled`, each shadow response is compared with the primary's: the status, the listed headers, the body (byte for byte, or as JSON values, so key order, whitespace, and number formatting don't matter, minus `ignore_fields`), and, with `latency_threshold`, the latency difference. `ignore_fields` takes bare names (ignored at any depth) or dotted paths with `*` for any key or array index. Bodies are captured up to `compare.max_body_bytes` as they stream to the client; larger ones count as `skipped`, never buffered whole.
+
+Mismatches go to a ring buffer of `diff_buffer_size` records and, unless `log_mismatches: false`, to a log line rate limited to a few per second:
+
+```
+mirror: mismatch on route /api/orders, backend http://orders-v2:8080: GET /api/orders/[REDACTED] reasons=body,status status=200/500 latency_delta=12.4ms mirror_id=4f1c… fields=items[0].price body_size=512/87
+```
+
+Records are redacted: no bodies (only their size and a short SHA-256), no query strings, long opaque path segments replaced with `[REDACTED]`, and no values of credential or cookie headers. With the [admin API](#admin-api) enabled:
+
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "http://127.0.0.1:9090/admin/v1/mirror/api%2Forders/diffs?limit=10"
+```
+
+```json
+{
+  "route": "/api/orders",
+  "id": "9b2f0c1d7a3e",
+  "auto_disabled": false,
+  "compare": {"enabled": true, "matches": 9312, "mismatches": 41, "skipped": 3, "recorded": 41, "buffer_size": 50},
+  "diffs": [
+    {
+      "time": "2026-12-17T10:31:02.114Z",
+      "mirror_id": "4f1c9a0e5b7d4c2a8e6f1b3d5a7c9e0f",
+      "route": "/api/orders",
+      "backend": "http://orders-v2:8080",
+      "method": "GET",
+      "path": "/api/orders/[REDACTED]",
+      "reasons": ["body", "status"],
+      "status": {"primary": 200, "mirror": 500},
+      "fields": ["items[0].price"],
+      "primary_body": {"size": 512, "sha256": "3e1f0b9c2d4a6e8f"},
+      "mirror_body": {"size": 87, "sha256": "a0b1c2d3e4f50617"},
+      "latency_ms": {"primary": 8.1, "mirror": 20.5, "delta": 12.4}
+    }
+  ]
+}
+```
+
+`{route}` is a route's `id` from `GET /admin/v1/routes` or its path prefix with the slashes escaped. A route that doesn't mirror answers 409, an unknown one 404, and `limit` must be 1-1000.
+
+### Logs, metrics, and dashboard
+
+Request log lines on a mirroring route end with `mirrored=true` or `mirrored=false`; other routes' lines are unchanged.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gatekeeper_mirror_requests_total` | `route`, `backend` | Copies sent to a shadow backend |
+| `gatekeeper_mirror_dropped_total` | `route`, `reason` | Copies not sent: `queue_full`, `body_too_large`, `auto_disabled`, `circuit_open`, `shutdown` |
+| `gatekeeper_mirror_failures_total` | `route`, `backend`, `reason` | Copies that failed: `error`, `timeout`, `panic` |
+| `gatekeeper_mirror_responses_total` | `route`, `backend`, `code` | Shadow responses by status code |
+| `gatekeeper_mirror_duration_seconds` | `route`, `backend` | Shadow latency (histogram) |
+| `gatekeeper_mirror_compare_total` | `route`, `result` | Comparisons: `match`, `mismatch`, `skipped` |
+| `gatekeeper_mirror_compare_mismatches_total` | `route`, `reason` | Mismatches by reason: `status`, `header`, `body`, `latency` |
+| `gatekeeper_mirror_latency_difference_seconds` | `route` | Shadow latency minus primary latency (histogram) |
+| `gatekeeper_mirror_queue_depth` | `route` | Copies waiting in the queue |
+| `gatekeeper_mirror_in_flight` | `route` | Copies being sent |
+| `gatekeeper_mirror_auto_disabled` | `route` | 1 while auto_disable has paused the route's mirroring |
+| `gatekeeper_mirror_circuit_breaker_state` | `route`, `backend` | Shadow breaker: 0 closed, 1 open, 2 half-open |
+
+All labels are bounded. The [Grafana dashboard](#grafana-dashboard) has a **Request mirroring** row: copies per second, drops and failures, shadow responses by status, shadow latency, compare results, and the queue, in-flight, auto_disable, and breaker gauges.
+
+### Try it
+
+The docker-compose demo mirrors `/api/users` to a second copy of the mock backend (`shadow-backend`) and compares the JSON responses:
+
+```bash
+docker-compose up --build
+curl -s localhost:8080/api/users -H "X-API-Key: demo-free-key" > /dev/null
+curl -s localhost:8080/metrics | grep gatekeeper_mirror_
+```
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
@@ -2788,6 +2962,7 @@ All responses are JSON. Errors always have the same shape:
 | `DELETE /admin/v1/faults/{id}` | Removes a fault injection rule |
 | `GET /admin/v1/introspection` | Token introspection: the endpoint, its circuit breaker, settings, and cache and call counts. See [Introspection endpoint](#introspection-endpoint) |
 | `GET /admin/v1/validation` | Routes validated against an OpenAPI spec: the spec in force, settings, and counts. See [Validation endpoint](#validation-endpoint) |
+| `GET /admin/v1/mirror/{route}/diffs` | A mirroring route's compare counts and its most recent redacted mismatches. See [Comparing responses](#comparing-responses) |
 
 `reload`, `cache/purge`, `ratelimits/{client}/reset`, `backends/{id}/drain`, `circuit-breakers/{id}/reset`, both ban endpoints, `POST routes/{route}/split`, and `POST` and `DELETE faults` accept `?dry_run=true`. A dry run reports what would happen and changes nothing. For `reload`, it validates the config file without applying it.
 
@@ -3182,6 +3357,13 @@ What's covered:
   - Through the router: the backend asked for identity, routes without compression byte-for-byte unchanged, one cached entry serving gzip, br, and identity clients, encoded backend responses never cached, compression after response transforms, retries, fault aborts and resets, and traffic split variants.
   - Request bodies inflated before validation and forwarding, 415 for other encodings, 400 for corrupt gzip, and 413 for a body or a zip bomb past the limit.
   - Metrics, span attributes, the `encoding=` log field, config defaults and errors, and reloads turning compression on and off (and a failed reload keeping it).
+- Request mirroring (`internal/mirror`, `internal/proxy/mirror_*_test.go`, `internal/gateway/mirror_test.go`, `internal/admin/mirror_test.go`, `internal/config/mirror_test.go`, `internal/middleware/logging_test.go`), with goleak checking every router and pool test and the suite under `-race`:
+  - Config defaults and validation, the safe-method default, the `allow_unsafe_methods` requirement and its warning at startup and reload, and sampling at 0%, 10%, and 100%.
+  - The client unaffected by a slow, down, failing, or panicking shadow, a full queue dropping copies at once, and a client going away never cancelling its copy.
+  - Body cloning with the primary body intact, the body cap for known and unknown lengths, credential stripping and `forward_credentials`, `exclude_headers`, the mirror headers on the copy only, `host_override`, and transforms applied to the copy.
+  - Never mirrored: WebSockets, gRPC, health and metrics paths, mirror loops, the admin listener, rejected requests (auth, access control, validation, rate limit), cache hits, open circuits, and fault aborts; no rate-limit tokens used, the cache never fed, faults never applied to the copy.
+  - The shadows' own circuit breaker, `auto_disable` on the error and drop rates, compare logic (status, headers, exact and JSON bodies, `ignore_fields`, gzip, latency), redaction of records and logs, the bounded diff buffer, and the admin endpoint.
+  - Tracing (a child span linked to the request's, `mirror=true`, `traceparent` on the copy), metrics and gauges, the `mirrored=` log field, traffic split variants, reloads keeping copies in flight, shutdown draining, and routes without mirroring unchanged.
 - A full end-to-end test (`TestGateway_EndToEnd`) that wires config → storage → limiters → the whole middleware chain → the proxy, then drives it through auth, CORS, per-tier rate limiting, and routing together, not in isolation.
 
 ## Load testing
@@ -3348,9 +3530,27 @@ BenchmarkEncode/258KB/br-11-32          375169967 ns/op      0.69 MB/s  0.07440 
 
 The defaults, gzip 6 and br 4, are where the curve bends. gzip 6 shrinks a 32 KB response to 15% in about 0.12 ms. Level 9 takes five times as long to save another point or two. On 32 KB, br 4 matches gzip 9's size in about half its time, and br 6 is another 1-3 points smaller for up to 70% more CPU. br 11 is a hundred times slower (39 ms for 32 KB, 375 ms for 258 KB). That suits precompressed static files, not a response compressed on every request, so keep `level.br` well below it on a gateway. Small bodies gain least: a 1.2 KB response only shrinks to 30-44%, which is why bodies under `min_size_bytes` are sent as they are. Encoders come from a pool, so compressing allocates almost nothing, except at br 11, which needs large per-response tables.
 
+### Request mirroring
+
+[`internal/proxy/mirror_bench_test.go`](internal/proxy/mirror_bench_test.go) sends GET and POST requests through the whole router to a local backend, on a route without mirroring, with mirroring sampled at 0% (the decision only), mirroring every request, and mirroring and comparing every request as JSON. From a local run (Apple M4):
+
+```
+go test ./internal/proxy -run '^$' -bench Router_Mirror -benchmem
+BenchmarkRouter_Mirror/off/GET-10            73468 ns/op    51939 B/op    134 allocs/op
+BenchmarkRouter_Mirror/off/POST-10           68499 ns/op    53743 B/op    149 allocs/op
+BenchmarkRouter_Mirror/sampled-0pct/GET-10   66538 ns/op    52271 B/op    135 allocs/op
+BenchmarkRouter_Mirror/sampled-0pct/POST-10  69713 ns/op    54833 B/op    150 allocs/op
+BenchmarkRouter_Mirror/on/GET-10             85685 ns/op    68841 B/op    251 allocs/op
+BenchmarkRouter_Mirror/on/POST-10            89988 ns/op    70418 B/op    278 allocs/op
+BenchmarkRouter_Mirror/on-compare/GET-10     98229 ns/op   110285 B/op    299 allocs/op
+BenchmarkRouter_Mirror/on-compare/POST-10    98204 ns/op   114783 B/op    327 allocs/op
+```
+
+A route that mirrors nothing costs nothing measurable. Mirroring every request adds the snapshot of the request and the queue send to the primary path; the rest of the difference is the copies themselves competing for the same CPU in the background on a single machine. With a real network between the gateway and its backends, the primary's latency is what it was, and a slow shadow fills the queue and drops copies instead of slowing anything down.
+
 ## Architecture Decisions
 
-Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed, why gRPC is proxied transparently and how gateway errors map to gRPC statuses, where response compression runs and why the cache stores uncompressed bodies — live in [`docs/adr/`](docs/adr/).
+Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed, why gRPC is proxied transparently and how gateway errors map to gRPC statuses, where response compression runs and why the cache stores uncompressed bodies, why request mirroring is fire-and-forget and strips credentials by default — live in [`docs/adr/`](docs/adr/).
 
 ## Configuration reference
 
@@ -3376,6 +3576,7 @@ fault_injection: { global_enabled, environment: production|staging|development|t
              # per route: grpc: { enabled, match: [ { service | method | prefix } ], backend_h2c, max_message_bytes, timeout, max_stream_duration, stream_idle_timeout, max_concurrent_streams, max_concurrent_streams_per_client, stream_message_rate: { messages_per_second, burst }, allow_reflection, methods: [ { service | method, timeout, rate_limit: { requests_per_second, burst }, retry_on_unavailable, max_message_bytes, stream_message_rate } ] }; health_check: { type: http|grpc, grpc_service }
              # per route: validation: { enabled, openapi_file, mode: enforce|report_only, reject_status: 400|422, reject_unknown_operations, validate_content_type, validate_non_json_bodies, max_body_bytes, max_json_depth, timeout }
              # per route: compression: { enabled, algorithms: [br, gzip], min_size_bytes, level: { gzip, br }, content_types: [...], skip_when_authenticated, skip_paths: [...], decompress_requests, max_decompressed_bytes }
+             # per route: mirror: { enabled, backends: [...], lb_strategy, backend_tls, sample_percent, methods: [...], allow_unsafe_methods, max_concurrent, queue_size, timeout, max_body_bytes, exclude_headers: [...], forward_credentials, host_override, variants: [...], circuit_breaker: {...}, auto_disable: { enabled, error_rate_percent, drop_rate_percent, min_requests, window, cooldown }, compare: { enabled, status, headers: [...], body: exact|json|none, ignore_fields: [...], max_body_bytes, latency_threshold, diff_buffer_size, log_mismatches } }
 admin:       { enabled, listen, tokens: [ { id, sha256 } ], mtls: { enabled, allowed_cns: [...] }, allowed_cidrs: [...], tls: { ...same as tls... }, auth_failures: { max_failures, window }, read_timeout, write_timeout, idle_timeout, max_body_bytes, audit_log }
 ```
 
