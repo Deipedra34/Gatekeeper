@@ -8,13 +8,18 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/fault"
+	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/mirror"
+	"gatekeeper/internal/websocket"
 )
 
 // mirrorIdleConnTimeout closes a shadow backend's idle connections
@@ -222,7 +227,7 @@ const mirrorDrainLimit = 64 << 10
 // for the retry transport to fill in, or nil when req isn't mirrored.
 func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirrorCall) {
 	mr := rt.mirror
-	if !mr.methods[req.Method] {
+	if !mr.methods[req.Method] || r.neverMirrored(req) {
 		return req, nil
 	}
 	if mr.variants != nil && !mr.variants[rt.variant] {
@@ -250,6 +255,26 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	variant := mc.variant
 	mr.state.Pool().Submit(func(ctx context.Context) {
 		r.runMirror(ctx, rt.label, mr, snap, variant)
+	})
+}
+
+// neverMirrored reports whether req is one no route mirrors, whatever
+// its settings: a WebSocket upgrade (a connection, not a request to
+// replay), a gRPC call (streams can't be replayed, and gRPC routes can't
+// mirror anyway), the metrics endpoint, a health check path, or a request
+// that is itself a mirror, so two gateways shadowing each other can't
+// loop. The admin API is on a listener of its own and never reaches the
+// router at all.
+func (r *Router) neverMirrored(req *http.Request) bool {
+	if websocket.IsUpgrade(req) || grpcwire.IsGRPC(req) || mirror.IsMirrored(req) {
+		return true
+	}
+	path := req.URL.Path
+	if r.metricsPath != "" && path == r.metricsPath {
+		return true
+	}
+	return slices.ContainsFunc(fault.BuiltinExemptPaths, func(p string) bool {
+		return path == p || strings.HasPrefix(path, p+"/")
 	})
 }
 
