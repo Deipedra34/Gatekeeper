@@ -578,10 +578,20 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	req = identityFromBackend(rt, req)
 
+	// Decided on the request as forwarded, after transforms; the mirrored
+	// copy is sent once the primary has answered (see mirror.go).
+	var mc *mirrorCall
+	if rt.mirror != nil {
+		req, mc = r.startMirror(rt, req)
+	}
+
 	if r.cacheableRequest(rt, req) {
 		r.serveWithCache(w, req, rt, rt.reqTransform.CacheVary(req, vars))
 	} else {
 		rt.proxy.ServeHTTP(w, req)
+	}
+	if mc != nil {
+		r.finishMirror(rt, mc)
 	}
 	// An injected connection reset failed the last attempt: nothing was
 	// written, and the client gets the reset instead of an answer.

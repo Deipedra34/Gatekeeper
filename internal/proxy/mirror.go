@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -48,6 +49,13 @@ type mirrorRoute struct {
 	// and maxBody is the largest request body mirrored.
 	headers mirror.HeaderPolicy
 	maxBody int64
+
+	// methods are the methods mirrored, sampler picks the share of their
+	// requests that are, and hostOverride is the mirrored requests' Host
+	// header, when set.
+	methods      map[string]bool
+	sampler      mirror.Sampler
+	hostOverride string
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -60,6 +68,13 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		state:   gen.Route(label, cfg),
 		headers: mirror.NewHeaderPolicy(cfg.ExcludeHeaders, cfg.ForwardCredentials, r.apiKeyHeader),
 		maxBody: cfg.MaxBodyBytes,
+
+		methods:      map[string]bool{},
+		sampler:      mirror.NewSampler(cfg.EffectiveSamplePercent()),
+		hostOverride: cfg.HostOverride,
+	}
+	for _, m := range cfg.EffectiveMethods() {
+		mr.methods[m] = true
 	}
 	var backends []*lb.Backend
 	for _, bc := range cfg.EffectiveBackends() {
@@ -177,4 +192,91 @@ func (mc *mirrorCall) markForwarded() {
 	mc.mu.Lock()
 	mc.forwarded = true
 	mc.mu.Unlock()
+}
+
+// mirrorDrainLimit is how much of a mirrored response's body is read,
+// when it isn't compared, before its connection is given up on: enough
+// to keep small responses' connections reusable without downloading big
+// ones for nothing.
+const mirrorDrainLimit = 64 << 10
+
+// startMirror decides whether req, on its way to rt's primary backend,
+// is mirrored: its method must be one the route mirrors, and the sampler
+// must pick it. It returns the request to forward, carrying a mirrorCall
+// for the retry transport to fill in, or nil when req isn't mirrored.
+func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirrorCall) {
+	mr := rt.mirror
+	if !mr.methods[req.Method] || !mr.sampler.Sample() {
+		return req, nil
+	}
+	mc := &mirrorCall{route: mr, variant: rt.variant}
+	return withMirrorCall(req, mc), mc
+}
+
+// finishMirror hands the mirrored copy of a request whose primary
+// response is complete to the route's worker pool, without ever
+// waiting: when the queue is full the copy is dropped. Nothing it does
+// reaches the client, whose response has already been written.
+func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
+	mc.mu.Lock()
+	snap, forwarded := mc.snapshot, mc.forwarded
+	mc.mu.Unlock()
+	if !forwarded || snap == nil {
+		return // never reached a primary backend, or too big to mirror
+	}
+	mr := mc.route
+	variant := mc.variant
+	mr.state.Pool().Submit(func(ctx context.Context) {
+		r.runMirror(ctx, rt.label, mr, snap, variant)
+	})
+}
+
+// mirrorOutcome is what became of one mirrored request.
+type mirrorOutcome struct {
+	backend string
+	status  int
+	err     error
+	latency time.Duration
+}
+
+// failed reports whether the outcome counts against the shadow backend:
+// an error, a timeout, or a 5xx.
+func (o mirrorOutcome) failed() bool { return o.err != nil || o.status >= 500 }
+
+// runMirror sends one mirrored request to a shadow backend, on a worker
+// of the route's pool. ctx is the pool's, never the client's request's.
+func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, snap *mirror.Snapshot, variant string) {
+	if ctx.Err() != nil {
+		return // shutting down
+	}
+	req := snap.Request(ctx, mirror.NewID(), mr.hostOverride)
+	b, err := mr.shadows.Pick(req, nil, nil)
+	if err != nil {
+		return // every shadow backend's circuit is open
+	}
+	cb := b.Breaker()
+	if cb != nil && !cb.Allow() {
+		return
+	}
+	var out mirrorOutcome
+	out.backend = b.Label()
+	if cb != nil {
+		// Deferred, so even a panic reports the attempt and frees its
+		// Half-Open trial slot.
+		defer func() { cb.Report(!out.failed()) }()
+	}
+	rewriteToBackend(req, b.Target())
+	release := b.Acquire()
+	defer release()
+
+	start := time.Now()
+	resp, err := b.Settings().Transport.RoundTrip(req)
+	out.latency = time.Since(start)
+	if err != nil {
+		out.err = err
+		return
+	}
+	out.status = resp.StatusCode
+	_, _ = io.CopyN(io.Discard, resp.Body, mirrorDrainLimit)
+	_ = resp.Body.Close()
 }
