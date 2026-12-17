@@ -60,6 +60,10 @@ type mirrorRoute struct {
 
 	// timeout bounds each mirrored request, response body included.
 	timeout time.Duration
+
+	// variants, on a split route, are the variants whose requests are
+	// mirrored; nil mirrors them whichever variant served them.
+	variants map[string]bool
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -80,6 +84,12 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 	}
 	for _, m := range cfg.EffectiveMethods() {
 		mr.methods[m] = true
+	}
+	if len(cfg.Variants) > 0 {
+		mr.variants = map[string]bool{}
+		for _, v := range cfg.Variants {
+			mr.variants[v] = true
+		}
 	}
 	var backends []*lb.Backend
 	for _, bc := range cfg.EffectiveBackends() {
@@ -206,12 +216,19 @@ func (mc *mirrorCall) markForwarded() {
 const mirrorDrainLimit = 64 << 10
 
 // startMirror decides whether req, on its way to rt's primary backend,
-// is mirrored: its method must be one the route mirrors, and the sampler
-// must pick it. It returns the request to forward, carrying a mirrorCall
+// is mirrored: its method must be one the route mirrors, on a split route
+// the variant serving it one the mirror takes requests from, and the
+// sampler must pick it. It returns the request to forward, carrying a mirrorCall
 // for the retry transport to fill in, or nil when req isn't mirrored.
 func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirrorCall) {
 	mr := rt.mirror
-	if !mr.methods[req.Method] || !mr.sampler.Sample() {
+	if !mr.methods[req.Method] {
+		return req, nil
+	}
+	if mr.variants != nil && !mr.variants[rt.variant] {
+		return req, nil
+	}
+	if !mr.sampler.Sample() {
 		return req, nil
 	}
 	mc := &mirrorCall{route: mr, variant: rt.variant}
