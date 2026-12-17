@@ -20,6 +20,11 @@ const (
 	DefaultMirrorBreakerOpenDuration = 30 * time.Second
 )
 
+// DefaultMirrorMethods are the methods mirrored when a route leaves
+// methods out: the safe ones, which shouldn't change anything on the
+// shadow backend.
+var DefaultMirrorMethods = []string{"GET", "HEAD", "OPTIONS"}
+
 // Bounds on the mirror settings, so a typo can't have the gateway hold
 // unbounded work or memory for traffic nobody waits on.
 const (
@@ -58,6 +63,10 @@ type RouteMirror struct {
 	// SamplePercent is the share of eligible requests mirrored, 0 to
 	// 100. Defaults to 100.
 	SamplePercent *float64 `yaml:"sample_percent,omitempty"`
+
+	// Methods are the request methods mirrored. Defaults to the safe
+	// ones: GET, HEAD, and OPTIONS.
+	Methods []string `yaml:"methods,omitempty"`
 
 	// MaxConcurrent caps the mirrored requests in flight on the route
 	// (the size of its worker pool), and QueueSize how many more may wait
@@ -117,6 +126,24 @@ func (m RouteMirror) EffectiveSamplePercent() float64 {
 	return *m.SamplePercent
 }
 
+// EffectiveMethods returns Methods, applying its default.
+func (m RouteMirror) EffectiveMethods() []string {
+	if len(m.Methods) == 0 {
+		return DefaultMirrorMethods
+	}
+	return m.Methods
+}
+
+// MirrorsMethod reports whether requests with method are mirrored.
+func (m RouteMirror) MirrorsMethod(method string) bool {
+	for _, x := range m.EffectiveMethods() {
+		if x == method {
+			return true
+		}
+	}
+	return false
+}
+
 // EffectiveBackends returns the shadow backends with defaults applied: a
 // weight of 1 when unset, and the mirror's backend_tls for those without
 // their own.
@@ -155,6 +182,9 @@ func (m *RouteMirror) applyDefaults() {
 	if m.SamplePercent == nil {
 		p := DefaultMirrorSamplePercent
 		m.SamplePercent = &p
+	}
+	if len(m.Methods) == 0 {
+		m.Methods = append([]string(nil), DefaultMirrorMethods...)
 	}
 	if m.MaxConcurrent == 0 {
 		m.MaxConcurrent = DefaultMirrorMaxConcurrent
@@ -258,6 +288,19 @@ func (m *RouteMirror) validate(where string, rt Route) error {
 
 	if p := m.EffectiveSamplePercent(); p < 0 || p > 100 {
 		return fmt.Errorf("%s.sample_percent must be between 0 and 100, got %g", where, p)
+	}
+	seenMethods := map[string]bool{}
+	for j, method := range m.EffectiveMethods() {
+		if method == "" || method != strings.ToUpper(method) || !validHeaderName(method) {
+			return fmt.Errorf("%s.methods[%d]: %q must be an upper-case HTTP method", where, j, method)
+		}
+		if method == "CONNECT" {
+			return fmt.Errorf("%s.methods[%d]: CONNECT is never mirrored", where, j)
+		}
+		if seenMethods[method] {
+			return fmt.Errorf("%s.methods[%d]: %s is listed twice", where, j, method)
+		}
+		seenMethods[method] = true
 	}
 	if m.MaxConcurrent < 1 || m.MaxConcurrent > maxMirrorConcurrent {
 		return fmt.Errorf("%s.max_concurrent must be between 1 and %d", where, maxMirrorConcurrent)
