@@ -97,6 +97,9 @@ func RequestLogger(logger *log.Logger) Middleware {
 			if e := notes.encoding.Load(); e != nil {
 				line += " encoding=" + *e
 			}
+			if m := notes.mirrored.Load(); m != nil {
+				line += " mirrored=" + strconv.FormatBool(*m)
+			}
 			if IsGRPCCall(r.Context()) && !notes.reset.Load() {
 				code := grpcwire.FromHTTPStatus(rec.status)
 				if c := notes.grpcStatus.Load(); c != nil {
@@ -119,6 +122,7 @@ type logNotes struct {
 	validation atomic.Pointer[string]
 	auth       atomic.Pointer[string]
 	encoding   atomic.Pointer[string]
+	mirrored   atomic.Pointer[bool]
 	grpcStatus atomic.Pointer[codes.Code]
 	reset      atomic.Bool
 }
@@ -166,6 +170,15 @@ func NoteAuthRefusal(ctx context.Context, reason string) {
 func NoteEncoding(ctx context.Context, encoding string) {
 	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
 		n.encoding.Store(&encoding)
+	}
+}
+
+// NoteMirrored records, on a route with mirroring enabled, whether a
+// copy of the request was queued for a shadow backend, for its log line.
+// Without RequestLogger in the chain it does nothing.
+func NoteMirrored(ctx context.Context, mirrored bool) {
+	if n, ok := ctx.Value(logNotesKey{}).(*logNotes); ok {
+		n.mirrored.Store(&mirrored)
 	}
 }
 

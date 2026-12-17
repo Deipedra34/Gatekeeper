@@ -31,6 +31,7 @@ import (
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/metrics"
+	"gatekeeper/internal/middleware"
 	"gatekeeper/internal/mirror"
 	"gatekeeper/internal/split"
 	"gatekeeper/internal/tracing"
@@ -593,8 +594,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	} else {
 		rt.proxy.ServeHTTP(w, req)
 	}
-	if mc != nil {
-		r.finishMirror(rt, mc)
+	if rt.mirror != nil {
+		middleware.NoteMirrored(req.Context(), mc != nil && r.finishMirror(rt, mc))
 	}
 	// An injected connection reset failed the last attempt: nothing was
 	// written, and the client gets the reset instead of an answer.

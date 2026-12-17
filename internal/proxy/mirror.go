@@ -296,8 +296,9 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 // finishMirror hands the mirrored copy of a request whose primary
 // response is complete to the route's worker pool, without ever
 // waiting: when the queue is full the copy is dropped. Nothing it does
-// reaches the client, whose response has already been written.
-func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
+// reaches the client, whose response has already been written. It
+// reports whether the copy was queued.
+func (r *Router) finishMirror(rt *route, mc *mirrorCall) bool {
 	mc.mu.Lock()
 	snap, forwarded, skip := mc.snapshot, mc.forwarded, mc.skip
 	primary := mc.primary
@@ -306,13 +307,13 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	}
 	mc.mu.Unlock()
 	if !forwarded {
-		return // never reached a primary backend
+		return false // never reached a primary backend
 	}
 	if snap == nil {
 		if skip != "" {
 			r.recordMirrorDrop(rt.label, skip)
 		}
-		return
+		return false
 	}
 	mr := mc.route
 	variant, traceCtx := mc.variant, mc.trace
@@ -330,6 +331,7 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 		guard.RecordDropped()
 		r.recordMirrorDrop(rt.label, mirrorDropQueueFull)
 	}
+	return queued
 }
 
 // recordMirrorDrop counts a request chosen for mirroring that wasn't sent.
