@@ -1056,7 +1056,7 @@ components:
             matches: { type: integer }
             mismatches: { type: integer }
             skipped: { type: integer }
-            recorded: { type: integer, description: Mismatches ever recorded, overwritten ones included }
+            recorded: { type: integer, description: "Mismatches ever recorded, overwritten ones included" }
             buffer_size: { type: integer }
         diffs:
           type: array
