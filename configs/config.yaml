@@ -464,6 +464,57 @@ cors:
 #                                      # bodies are forwarded as sent); other
 #                                      # encodings get 415, corrupt gzip 400
 #     max_decompressed_bytes: 10485760 # default 10 MiB; larger is 413
+#
+# A route can mirror (shadow) a copy of its requests to other backends,
+# fire-and-forget (see README.md's "Request mirroring"): the copy is sent
+# from a bounded worker pool after the client's response is done, with its
+# own timeout, circuit breaker and connections, so a slow, failing or
+# missing shadow never affects the client. When the queue is full the
+# copy is dropped and counted. Only safe methods are mirrored by default;
+# mirroring POST, PUT, PATCH or DELETE REPLAYS them on the shadow (orders,
+# payments, emails happen twice unless it writes nowhere real), so it
+# needs allow_unsafe_methods: true and logs a warning at every start and
+# reload. Credentials (Authorization, cookies, API keys) are stripped
+# unless forward_credentials: true. Rejected requests (auth, access
+# control, validation, rate limit), cache hits, WebSockets, gRPC, health
+# checks and /metrics are never mirrored, and copies use no rate limit
+# tokens. Routes without a mirror section are proxied exactly as before.
+#   mirror:
+#     enabled: false                   # default: off
+#     backends:                        # same fields as a route's backends
+#       - target: "http://localhost:9100"
+#     lb_strategy: round_robin         # across the shadow backends
+#     sample_percent: 100              # 0-100, default 100
+#     methods: [GET, HEAD, OPTIONS]    # default: safe methods only
+#     allow_unsafe_methods: false      # required for POST/PUT/PATCH/DELETE
+#     max_concurrent: 4                # worker goroutines (default 4)
+#     queue_size: 64                   # waiting copies; beyond it, dropped
+#     timeout: 5s                      # per copy, never the client's context
+#     max_body_bytes: 1048576          # larger bodies aren't mirrored
+#     exclude_headers: [X-Debug]       # never sent to the shadow
+#     forward_credentials: false       # default: strip credentials
+#     host_override: ""                # Host header for the copies
+#     variants: [canary]               # traffic_split routes: only these
+#     circuit_breaker:                 # the shadows' own breaker
+#       failure_threshold: 5
+#       open_duration: 30s
+#     auto_disable:                    # pause when the shadow misbehaves
+#       enabled: false
+#       error_rate_percent: 50
+#       drop_rate_percent: 50
+#       min_requests: 20
+#       window: 1m
+#       cooldown: 5m
+#     compare:                         # compare with the primary response
+#       enabled: false
+#       status: true
+#       headers: [Content-Type]
+#       body: exact                    # exact, json or none
+#       ignore_fields: [timestamp, request_id]   # json only
+#       max_body_bytes: 65536
+#       latency_threshold: 200ms       # a slower shadow is a mismatch
+#       diff_buffer_size: 50           # GET /admin/v1/mirror/{route}/diffs
+#       log_mismatches: true           # redacted, rate limited
 routes:
   - path_prefix: "/ws"
     target: "http://localhost:9000"
