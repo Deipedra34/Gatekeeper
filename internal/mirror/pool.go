@@ -133,12 +133,7 @@ func (p *Pool) Panics() uint64 { return p.panics.Load() }
 // all finished in time, ctx's error otherwise. Calling it again waits
 // the same way.
 func (p *Pool) Close(ctx context.Context) error {
-	p.mu.Lock()
-	if !p.closed {
-		p.closed = true
-		close(p.tasks)
-	}
-	p.mu.Unlock()
+	p.stopTaking()
 
 	done := make(chan struct{})
 	go func() {
@@ -154,6 +149,16 @@ func (p *Pool) Close(ctx context.Context) error {
 		<-done
 		return ctx.Err()
 	}
+}
+
+// stopTaking makes Submit refuse every task from now on.
+func (p *Pool) stopTaking() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.tasks)
+	}
+	p.mu.Unlock()
 }
 
 // Stop closes the pool, cancelling whatever is still running or queued

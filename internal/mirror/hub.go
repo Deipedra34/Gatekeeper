@@ -277,8 +277,10 @@ func (g *Generation) Discard() {
 	}
 }
 
-// retire closes p in the background, giving its work up to grace.
+// retire closes p: it takes nothing new from now on, and its work gets up
+// to grace, in the background, to finish.
 func (h *Hub) retire(p *Pool, grace time.Duration) {
+	p.stopTaking()
 	h.mu.Lock()
 	h.retiring[p] = struct{}{}
 	h.wg.Add(1)
