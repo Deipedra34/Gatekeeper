@@ -299,7 +299,7 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 // reaches the client, whose response has already been written.
 func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 	mc.mu.Lock()
-	snap, forwarded := mc.snapshot, mc.forwarded
+	snap, forwarded, skip := mc.snapshot, mc.forwarded, mc.skip
 	primary := mc.primary
 	if mc.faulted {
 		primary = nil // an injected fault's answer, not the backend's
@@ -309,8 +309,8 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 		return // never reached a primary backend
 	}
 	if snap == nil {
-		if mc.skip != "" {
-			r.recordMirrorDrop(rt.label, mc.skip)
+		if skip != "" {
+			r.recordMirrorDrop(rt.label, skip)
 		}
 		return
 	}
