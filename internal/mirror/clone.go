@@ -41,9 +41,11 @@ func NewSnapshot(req *http.Request, body []byte, policy HeaderPolicy) *Snapshot 
 }
 
 // Request builds a mirrored request from s, under ctx, marked with the
-// mirror headers and id. Each call returns a request of its own, with
-// its own copy of the headers and its own body reader.
-func (s *Snapshot) Request(ctx context.Context, id string) *http.Request {
+// mirror headers and id. hostOverride, when set, replaces the Host
+// header the primary backend got (the route's host_override). Each call
+// returns a request of its own, with its own copy of the headers and its
+// own body reader.
+func (s *Snapshot) Request(ctx context.Context, id, hostOverride string) *http.Request {
 	u := *s.URL
 	req := (&http.Request{
 		Method:     s.Method,
@@ -56,6 +58,9 @@ func (s *Snapshot) Request(ctx context.Context, id string) *http.Request {
 	}).WithContext(ctx)
 	if req.Header == nil {
 		req.Header = http.Header{}
+	}
+	if hostOverride != "" {
+		req.Host = hostOverride
 	}
 	if len(s.Body) > 0 {
 		body := s.Body
