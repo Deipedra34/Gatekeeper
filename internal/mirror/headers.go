@@ -34,17 +34,18 @@ var credentialNameParts = []string{"token", "secret", "password", "passwd", "api
 // reverse proxy has already removed them from what it forwards; this is
 // a second line.
 var hopHeaders = map[string]bool{
-	"Connection":          true,
-	"Proxy-Connection":    true,
-	"Keep-Alive":          true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Transfer-Encoding":   true,
-	"Upgrade":             true,
-	"Proxy-Authenticate":  true,
-	"Http2-Settings":      true,
-	"Content-Length":      true, // set from the body actually sent
-	"X-Gatekeeper-Mirror": true, // set by the mirror itself
+	"Connection":         true,
+	"Proxy-Connection":   true,
+	"Keep-Alive":         true,
+	"Te":                 true,
+	"Trailer":            true,
+	"Transfer-Encoding":  true,
+	"Upgrade":            true,
+	"Proxy-Authenticate": true,
+	"Http2-Settings":     true,
+	"Content-Length":     true, // set from the body actually sent
+	HeaderMirror:         true, // set by Mark
+	HeaderMirrorID:       true,
 }
 
 // IsCredentialHeader reports whether name (any case) carries a
