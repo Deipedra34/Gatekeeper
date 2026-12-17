@@ -36,6 +36,8 @@ type Comparer struct {
 	body             string
 	latencyThreshold time.Duration
 	maxBody          int64
+	// ignore are the json body's ignore_fields; nil compares every field.
+	ignore *ignoreSet
 }
 
 // NewComparer compiles cfg; nil when comparison is off.
@@ -51,6 +53,9 @@ func NewComparer(cfg *config.MirrorCompare) *Comparer {
 	}
 	for _, h := range cfg.Headers {
 		c.headers = append(c.headers, http.CanonicalHeaderKey(h))
+	}
+	if c.body == config.MirrorCompareBodyJSON && len(cfg.IgnoreFields) > 0 {
+		c.ignore = newIgnoreSet(cfg.IgnoreFields)
 	}
 	return c
 }
@@ -132,6 +137,17 @@ func (c *Comparer) compareBody(primary, mirror *Response, res *Result) {
 	case p == nil || m == nil:
 		res.BodySkipped = SkipBodyTooLarge
 		return
+	}
+	if c.body == config.MirrorCompareBodyJSON {
+		equal, fields, ok := compareJSON(p, m, c.ignore)
+		if ok {
+			if !equal {
+				res.Reasons = append(res.Reasons, ReasonBody)
+				res.Fields = fields
+			}
+			return
+		}
+		// Not JSON on one side or both: compared byte for byte instead.
 	}
 	if !bytes.Equal(p, m) {
 		res.Reasons = append(res.Reasons, ReasonBody)
