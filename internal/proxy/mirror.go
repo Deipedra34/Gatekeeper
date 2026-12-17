@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"time"
 
+	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/mirror"
@@ -65,6 +66,7 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		mr.transports = append(mr.transports, transport)
 		backends = append(backends, lb.NewBackend(label, target, lb.Settings{
 			Weight: bc.Weight, Transport: transport, TLSConfig: tlsCfg,
+			Breaker: mirrorBreaker(mr.state, cfg.CircuitBreaker, lb.Label(target)),
 		}))
 	}
 	mr.shadows = lb.NewPool(lb.PoolConfig{
@@ -72,6 +74,28 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		Strategy: cfg.EffectiveLBStrategy(),
 	}, backends, nil, log.Default())
 	return mr, nil
+}
+
+// mirrorBreaker returns the circuit breaker of one shadow backend, or nil
+// when the mirror's circuit_breaker is off. It's the shadow backend's
+// own: it reports to no metric the route's breakers report to, and only
+// mirrored requests feed it. While it's open, the shadow backend gets no
+// mirrored requests; after open_duration it gets a trial one. It's kept
+// across reloads that leave its target and settings unchanged.
+func mirrorBreaker(state *mirror.RouteState, cb config.RouteCircuitBreaker, target string) *circuitbreaker.CircuitBreaker {
+	if !cb.IsEnabled() || cb.FailureThreshold <= 0 {
+		return nil
+	}
+	cfg := circuitbreaker.Config{
+		FailureThreshold:    cb.FailureThreshold,
+		OpenDuration:        cb.OpenDuration.Duration,
+		HalfOpenMaxRequests: max(cb.HalfOpenMaxRequests, 1),
+		SuccessesToClose:    max(cb.HalfOpenSuccessesToClose, 1),
+		FailuresToReopen:    max(cb.HalfOpenFailuresToReopen, 1),
+	}
+	return state.Breaker(target, fmt.Sprintf("%+v", cfg), func() *circuitbreaker.CircuitBreaker {
+		return circuitbreaker.New(cfg, nil, "")
+	})
 }
 
 // closeIdle closes the shadow backends' idle connections.
