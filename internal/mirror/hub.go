@@ -77,8 +77,12 @@ type RouteState struct {
 	// diffs is nil when the route doesn't compare responses.
 	diffs *DiffRing
 
+	// breakers are the shadow backends' circuit breakers in use, by
+	// target and configuration; inherited are the previous generation's,
+	// reused when a target and its configuration are unchanged.
 	breakersMu sync.Mutex
-	breakers   map[string]*circuitbreaker.CircuitBreaker
+	breakers   map[string]shadowBreaker
+	inherited  map[string]shadowBreaker
 
 	matches, mismatches, skipped atomic.Uint64
 }
@@ -117,20 +121,29 @@ func (s *RouteState) CompareCounts() (matches, mismatches, skipped uint64) {
 	return s.matches.Load(), s.mismatches.Load(), s.skipped.Load()
 }
 
+// shadowBreaker is one shadow backend's circuit breaker.
+type shadowBreaker struct {
+	target string
+	cb     *circuitbreaker.CircuitBreaker
+}
+
 // Breaker returns the circuit breaker of the shadow backend target,
 // creating it with build when there's none for this configuration (key)
 // yet. A breaker survives reloads that leave its target and key alone,
-// state included.
+// state included; one a reload no longer asks for is forgotten.
 func (s *RouteState) Breaker(target, key string, build func() *circuitbreaker.CircuitBreaker) *circuitbreaker.CircuitBreaker {
 	s.breakersMu.Lock()
 	defer s.breakersMu.Unlock()
 	id := target + "\x00" + key
-	if cb, ok := s.breakers[id]; ok {
-		return cb
+	if b, ok := s.breakers[id]; ok {
+		return b.cb
 	}
-	cb := build()
-	s.breakers[id] = cb
-	return cb
+	b, ok := s.inherited[id]
+	if !ok {
+		b = shadowBreaker{target: target, cb: build()}
+	}
+	s.breakers[id] = b
+	return b.cb
 }
 
 // Generation is the set of route states one router uses. A router built
@@ -158,7 +171,7 @@ func (g *Generation) Route(label string, cfg config.RouteMirror) *RouteState {
 	prev := h.live[label]
 	h.mu.Unlock()
 
-	s := &RouteState{label: label, cfg: cfg, breakers: map[string]*circuitbreaker.CircuitBreaker{}}
+	s := &RouteState{label: label, cfg: cfg, breakers: map[string]shadowBreaker{}}
 	s.poolKey = fmt.Sprintf("%d/%d", cfg.MaxConcurrent, cfg.QueueSize)
 	if prev != nil && prev.poolKey == s.poolKey {
 		s.pool = prev.pool
@@ -190,9 +203,7 @@ func (g *Generation) Route(label string, cfg config.RouteMirror) *RouteState {
 
 	if prev != nil {
 		prev.breakersMu.Lock()
-		for k, cb := range prev.breakers {
-			s.breakers[k] = cb
-		}
+		s.inherited = prev.breakers
 		prev.breakersMu.Unlock()
 		s.matches.Store(prev.matches.Load())
 		s.mismatches.Store(prev.mismatches.Load())
