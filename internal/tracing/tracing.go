@@ -52,6 +52,9 @@ const (
 	SpanBackendAttempt      = "backend.attempt"
 	SpanWebSocketHandshake  = "websocket.handshake"
 	SpanWebSocketConnection = "websocket.connection"
+	// SpanMirror is a mirrored request to a shadow backend: a child of
+	// the request's server span, linked to it too, ending after it.
+	SpanMirror = "mirror"
 )
 
 // Attribute keys. Standard OpenTelemetry semantic-convention names are
@@ -154,6 +157,15 @@ const (
 	AttrRPCMethod         = attribute.Key("rpc.method")
 	AttrRPCGRPCStatusCode = attribute.Key("rpc.grpc.status_code")
 
+	// AttrMirror is true on a mirror span, and on the server span of a
+	// request that was mirrored. AttrMirrorID is the mirrored request's
+	// ID (the X-Gatekeeper-Mirror-Id header it carried), and
+	// AttrMirrorOutcome what became of it: "success", "error", "timeout",
+	// or "status" (a 5xx).
+	AttrMirror        = attribute.Key("mirror")
+	AttrMirrorID      = attribute.Key("gatekeeper.mirror.id")
+	AttrMirrorOutcome = attribute.Key("gatekeeper.mirror.outcome")
+
 	AttrWSRejectReason = attribute.Key("gatekeeper.websocket.reject_reason")
 	AttrWSCloseReason  = attribute.Key("gatekeeper.websocket.close_reason")
 )
@@ -169,6 +181,22 @@ func Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (con
 // pass a constant or a classified reason — never a raw error message.
 func Fail(span trace.Span, description string) {
 	span.SetStatus(codes.Error, description)
+}
+
+// Detach returns dst carrying src's span and trace propagator, and
+// nothing else of src: not its deadline, its cancellation, or any other
+// value. Work that outlives a request — a mirrored copy of it — starts
+// its spans from the result, as children of the request's span, under
+// dst's own lifetime. With tracing disabled it returns dst.
+func Detach(dst, src context.Context) context.Context {
+	span := trace.SpanFromContext(src)
+	if !span.SpanContext().IsValid() {
+		return dst
+	}
+	if p, ok := src.Value(propagatorKey{}).(propagation.TextMapPropagator); ok {
+		dst = withPropagator(dst, p)
+	}
+	return trace.ContextWithSpan(dst, span)
 }
 
 type propagatorKey struct{}

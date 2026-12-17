@@ -13,12 +13,16 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/mirror"
+	"gatekeeper/internal/tracing"
 	"gatekeeper/internal/websocket"
 )
 
@@ -177,6 +181,10 @@ type mirrorCall struct {
 	route   *mirrorRoute
 	variant string
 
+	// trace carries the request's span, and nothing else, for the mirror
+	// span to start from.
+	trace context.Context
+
 	mu        sync.Mutex
 	snapshot  *mirror.Snapshot
 	skip      string
@@ -276,6 +284,9 @@ func (r *Router) startMirror(rt *route, req *http.Request) (*http.Request, *mirr
 		return req, nil // auto_disable tripped: paused until its cooldown ends
 	}
 	mc := &mirrorCall{route: mr, variant: rt.variant}
+	// Only the request's span is kept, for the mirror span to start from:
+	// none of the request's context outlives it.
+	mc.trace = tracing.Detach(context.Background(), req.Context())
 	return withMirrorCall(req, mc), mc
 }
 
@@ -295,14 +306,15 @@ func (r *Router) finishMirror(rt *route, mc *mirrorCall) {
 		return // never reached a primary backend, or too big to mirror
 	}
 	mr := mc.route
-	variant := mc.variant
+	variant, traceCtx := mc.variant, mc.trace
 	pool, guard := mr.state.Pool(), mr.state.Guard()
 	queued := pool.Submit(func(ctx context.Context) {
-		r.runMirror(ctx, rt.label, mr, snap, variant, primary)
+		r.runMirror(tracing.Detach(ctx, traceCtx), rt.label, mr, snap, variant, primary)
 	})
 	switch {
 	case queued:
 		guard.RecordQueued()
+		trace.SpanFromContext(traceCtx).SetAttributes(tracing.AttrMirror.Bool(true))
 	case !pool.Closed():
 		guard.RecordDropped() // the queue was full
 	}
@@ -359,17 +371,39 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	ctx, cancel := context.WithTimeout(ctx, mr.timeout)
 	defer cancel()
 	id := mirror.NewID()
+
+	// A span of its own, a child of the request's server span and linked
+	// to it, so the mirrored request shows up in the request's trace
+	// without ever being part of its latency. Exporting it is
+	// asynchronous, like every span's: nothing here waits on the
+	// collector.
+	parent := trace.SpanContextFromContext(ctx)
+	ctx, span := tracing.Start(ctx, tracing.SpanMirror,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithLinks(trace.Link{SpanContext: parent, Attributes: []attribute.KeyValue{tracing.AttrMirror.Bool(true)}}),
+		trace.WithAttributes(
+			tracing.AttrMirror.Bool(true),
+			tracing.AttrMirrorID.String(id),
+			tracing.AttrHTTPRoute.String(label),
+			tracing.AttrHTTPMethod.String(tracing.Method(snap.Method)),
+		))
+	defer span.End()
+
 	req := snap.Request(ctx, id, mr.hostOverride)
 	b, err := mr.shadows.Pick(req, nil, nil)
 	if err != nil {
+		span.SetAttributes(tracing.AttrErrorType.String(mirrorDropCircuitOpen))
 		return // every shadow backend's circuit is open
 	}
 	cb := b.Breaker()
 	if cb != nil && !cb.Allow() {
+		span.SetAttributes(tracing.AttrErrorType.String(mirrorDropCircuitOpen))
 		return
 	}
 	var out mirrorOutcome
 	out.backend = b.Label()
+	span.SetAttributes(tracing.AttrBackend.String(out.backend))
+	defer func() { traceMirrorOutcome(span, out) }()
 	// Deferred, so even a panic reports the attempt — to the auto_disable
 	// guard, and to the breaker, freeing its Half-Open trial slot.
 	defer func() {
@@ -379,6 +413,7 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 		mr.state.Guard().RecordResult(out.failed())
 	}()
 	rewriteToBackend(req, b.Target())
+	tracing.Inject(ctx, req.Header)
 	release := b.Acquire()
 	defer release()
 
@@ -431,6 +466,29 @@ func (r *Router) compareMirror(label string, mr *mirrorRoute, snap *mirror.Snaps
 	mr.state.Diffs().Add(d)
 	if mr.logMismatches {
 		r.mirrors.LogMismatch(d)
+	}
+}
+
+// traceMirrorOutcome records out on the mirror span.
+func traceMirrorOutcome(span trace.Span, out mirrorOutcome) {
+	outcome := "success"
+	switch {
+	case out.timedOut():
+		outcome = "timeout"
+	case out.err != nil:
+		outcome = "error"
+	case out.status >= 500:
+		outcome = "status"
+	}
+	span.SetAttributes(tracing.AttrMirrorOutcome.String(outcome))
+	if out.status != 0 {
+		span.SetAttributes(tracing.AttrHTTPStatus.Int(out.status))
+	}
+	if outcome != "success" {
+		if out.err != nil {
+			span.SetAttributes(tracing.AttrErrorType.String(tracing.ErrorType(out.err)))
+		}
+		tracing.Fail(span, outcome)
 	}
 }
 
