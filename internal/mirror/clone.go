@@ -72,3 +72,16 @@ func (s *Snapshot) Request(ctx context.Context, id string) *http.Request {
 	Mark(req.Header, id)
 	return req
 }
+
+// BodyFits reports whether a request body may be mirrored under the
+// route's max_body_bytes: neither its declared Content-Length nor the
+// bytes actually read may exceed maxBytes. A body of unknown length
+// (contentLength -1, chunked) is judged by what was read. A request that
+// doesn't fit isn't mirrored at all — a truncated body would only make
+// the shadow backend answer differently for the wrong reason.
+func BodyFits(contentLength int64, body []byte, maxBytes int64) bool {
+	if contentLength > maxBytes {
+		return false
+	}
+	return int64(len(body)) <= maxBytes
+}
