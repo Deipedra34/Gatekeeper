@@ -46,3 +46,9 @@ func redactedTarget(target string) string {
 	}
 	return lb.Label(u)
 }
+
+// MirrorRoute returns the live mirroring state of the route labelled
+// label; false when it doesn't mirror requests.
+func (g *Gateway) MirrorRoute(label string) (*mirror.RouteState, bool) {
+	return g.mirrors.Route(label)
+}

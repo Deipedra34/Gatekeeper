@@ -32,6 +32,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /admin/v1/faults", s.listFaults)
 	s.mux.HandleFunc("GET /admin/v1/validation", s.listValidation)
 	s.mux.HandleFunc("GET /admin/v1/introspection", s.introspection)
+	s.mux.HandleFunc("GET /admin/v1/mirror/{route}/diffs", s.getMirrorDiffs)
 
 	s.mux.HandleFunc("POST /admin/v1/reload", s.reloadConfig)                 // dry_run
 	s.mux.HandleFunc("POST /admin/v1/cache/purge", s.purgeCache)              // destructive, dry_run

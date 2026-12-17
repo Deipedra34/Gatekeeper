@@ -411,6 +411,43 @@ paths:
         "429": { $ref: "#/components/responses/TooManyAuthFailures" }
         "502": { $ref: "#/components/responses/StoreError" }
 
+  /admin/v1/mirror/{route}/diffs:
+    get:
+      tags: [read]
+      summary: A mirroring route's recent mismatches
+      description: |
+        How many mirrored responses matched the primary's, differed from
+        it, or couldn't be compared, whether auto_disable has paused the
+        route's mirroring, and the most recent mismatches, newest first.
+        Mismatches are redacted: bodies appear only as their size and a
+        short SHA-256 prefix, paths without their query string and with
+        long opaque segments replaced, and values of headers that carry
+        credentials as "[REDACTED]". The buffer holds the route's last
+        compare.diff_buffer_size mismatches and is kept across reloads.
+      operationId: getMirrorDiffs
+      parameters:
+        - $ref: "#/components/parameters/RouteID"
+        - name: limit
+          in: query
+          description: Return only this many of the newest mismatches.
+          schema: { type: integer, minimum: 1, maximum: 1000 }
+      responses:
+        "200":
+          description: The route's compare counts and recent mismatches
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MirrorDiffs" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The route doesn't mirror requests
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyAuthFailures" }
+
   /admin/v1/routes/{route}/split:
     get:
       tags: [read]
@@ -1005,6 +1042,72 @@ components:
             reason: { type: string }
             auto: { type: boolean }
             at: { type: string, format: date-time }
+
+    MirrorDiffs:
+      type: object
+      properties:
+        route: { type: string }
+        id: { type: string }
+        auto_disabled: { type: boolean }
+        compare:
+          type: object
+          properties:
+            enabled: { type: boolean }
+            matches: { type: integer }
+            mismatches: { type: integer }
+            skipped: { type: integer }
+            recorded: { type: integer, description: Mismatches ever recorded, overwritten ones included }
+            buffer_size: { type: integer }
+        diffs:
+          type: array
+          items: { $ref: "#/components/schemas/MirrorDiff" }
+
+    MirrorDiff:
+      type: object
+      properties:
+        time: { type: string, format: date-time }
+        mirror_id: { type: string, description: The X-Gatekeeper-Mirror-Id the mirrored request carried }
+        route: { type: string }
+        backend: { type: string, description: The shadow backend }
+        variant: { type: string }
+        method: { type: string }
+        path: { type: string, description: Without the query string; long opaque segments redacted }
+        reasons:
+          type: array
+          items: { type: string, enum: [status, header, body, latency] }
+        status:
+          type: object
+          properties:
+            primary: { type: integer }
+            mirror: { type: integer }
+        headers:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              primary: { type: string }
+              mirror: { type: string }
+        fields:
+          type: array
+          description: Paths of the JSON fields that differ (body json), at most 10
+          items: { type: string }
+        body_skipped: { type: string, enum: [body_too_large, encoding] }
+        primary_body: { $ref: "#/components/schemas/MirrorBody" }
+        mirror_body: { $ref: "#/components/schemas/MirrorBody" }
+        latency_ms:
+          type: object
+          properties:
+            primary: { type: number }
+            mirror: { type: number }
+            delta: { type: number }
+
+    MirrorBody:
+      type: object
+      properties:
+        size: { type: integer }
+        sha256: { type: string, description: First 16 hex characters of the body's SHA-256 }
+        truncated: { type: boolean }
 
     SplitRequest:
       type: object
