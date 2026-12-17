@@ -321,6 +321,11 @@ type Route struct {
 	// request bodies (see RouteCompression). Nil (the default) changes
 	// nothing and costs nothing.
 	Compression *RouteCompression `yaml:"compression,omitempty"`
+
+	// Mirror copies a share of the route's requests to shadow backends,
+	// fire and forget (see RouteMirror). Nil (the default) mirrors
+	// nothing and costs nothing.
+	Mirror *RouteMirror `yaml:"mirror,omitempty"`
 }
 
 // DefaultWSIdleTimeout is the WebSocket idle timeout applied to a route
@@ -541,6 +546,7 @@ func (c *Config) applyDefaults() {
 	c.applyValidationDefaults()
 	c.applyGRPCDefaults()
 	c.applyCompressionDefaults()
+	c.applyMirrorDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
