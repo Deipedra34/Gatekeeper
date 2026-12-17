@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/config"
 )
@@ -18,13 +19,23 @@ import (
 // in-flight requests, which are never dropped by the reload itself.
 const retireGrace = time.Second
 
+// Mismatch log rate limit, shared by every route: a burst of
+// mismatchLogBurst lines, then one per mismatchLogInterval. Lines over it
+// are dropped and counted in the next line that gets through; the diff
+// buffer and the metrics still see every mismatch.
+const (
+	mismatchLogInterval = 2 * time.Second
+	mismatchLogBurst    = 5
+)
+
 // Hub owns every route's mirror worker pool and the mirror state that
 // outlives a config reload: the auto_disable guard, the shadow backends'
 // circuit breakers, the compare counts, and the recent mismatches. The
 // gateway keeps one Hub for its whole life, like the WebSocket hub, and
 // each router it builds takes a Generation of it.
 type Hub struct {
-	logger *log.Logger
+	logger      *log.Logger
+	mismatchLog *accesscontrol.LogThrottle
 
 	mu       sync.Mutex
 	live     map[string]*RouteState
@@ -38,7 +49,18 @@ func NewHub(logger *log.Logger) *Hub {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &Hub{logger: logger, live: map[string]*RouteState{}, retiring: map[*Pool]struct{}{}}
+	return &Hub{
+		logger:      logger,
+		mismatchLog: accesscontrol.NewLogThrottle(logger, mismatchLogInterval, mismatchLogBurst),
+		live:        map[string]*RouteState{},
+		retiring:    map[*Pool]struct{}{},
+	}
+}
+
+// LogMismatch logs d's one-line summary, rate limited across every
+// route.
+func (h *Hub) LogMismatch(d Diff) {
+	h.mismatchLog.Printf("%s", d.Summary())
 }
 
 // RouteState is one mirroring route's state.

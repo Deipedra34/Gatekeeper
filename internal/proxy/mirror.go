@@ -71,8 +71,10 @@ type mirrorRoute struct {
 	variants map[string]bool
 
 	// comparer compares mirrored responses with the primary's; nil when
-	// the route doesn't compare them.
-	comparer *mirror.Comparer
+	// the route doesn't compare them. logMismatches logs each mismatch's
+	// redacted summary, rate limited.
+	comparer      *mirror.Comparer
+	logMismatches bool
 }
 
 // buildMirror compiles rt's mirror section; nil when it doesn't mirror.
@@ -92,6 +94,7 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 		timeout:      cfg.Timeout.Duration,
 		comparer:     mirror.NewComparer(cfg.Compare),
 	}
+	mr.logMismatches = mr.comparer != nil && cfg.Compare.ShouldLogMismatches()
 	for _, m := range cfg.EffectiveMethods() {
 		mr.methods[m] = true
 	}
@@ -426,6 +429,9 @@ func (r *Router) compareMirror(label string, mr *mirrorRoute, snap *mirror.Snaps
 		Method: snap.Method, Path: snap.URL.Path,
 	}, primary, shadow, res)
 	mr.state.Diffs().Add(d)
+	if mr.logMismatches {
+		r.mirrors.LogMismatch(d)
+	}
 }
 
 // mirrorError is err, from a mirrored request under ctx, as a timeout
