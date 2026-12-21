@@ -51,7 +51,7 @@ func (hc *healthChecker) run(ctx context.Context) {
 
 func (hc *healthChecker) probeAll(ctx context.Context) {
 	var wg sync.WaitGroup
-	for _, b := range hc.pool.backends {
+	for _, b := range hc.pool.Backends() {
 		if b.Draining() {
 			continue
 		}

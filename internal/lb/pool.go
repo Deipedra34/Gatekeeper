@@ -43,18 +43,25 @@ type PoolConfig struct {
 // Pool is one route's set of backends and the policy for choosing
 // between them.
 type Pool struct {
-	cfg      PoolConfig
-	backends []*Backend
-	metrics  *metrics.Metrics
-	logger   *log.Logger
+	cfg     PoolConfig
+	state   atomic.Pointer[poolState]
+	metrics *metrics.Metrics
+	logger  *log.Logger
 
-	rr   atomic.Uint64 // round_robin / tie-break counter
-	ring *hashRing     // ip_hash / consistent_hash
+	rr atomic.Uint64 // round_robin / tie-break counter
 
 	wrrMu      sync.Mutex
 	wrrCurrent map[*Backend]int
 
 	checker *healthChecker
+}
+
+// poolState is a pool's backends and what's derived from them. It's
+// replaced whole, never changed, so a request reads one consistent
+// state with a single atomic load.
+type poolState struct {
+	backends []*Backend
+	ring     *hashRing // ip_hash / consistent_hash
 }
 
 // NewPool builds a pool over backends. It doesn't start health checks;
@@ -66,21 +73,46 @@ func NewPool(cfg PoolConfig, backends []*Backend, m *metrics.Metrics, logger *lo
 	if cfg.Strategy == "" {
 		cfg.Strategy = config.LBRoundRobin
 	}
-	p := &Pool{cfg: cfg, backends: backends, metrics: m, logger: logger, wrrCurrent: map[*Backend]int{}}
-	if cfg.Strategy == config.LBIPHash || cfg.Strategy == config.LBConsistentHash {
-		p.ring = newHashRing(backends)
-	}
+	p := &Pool{cfg: cfg, metrics: m, logger: logger, wrrCurrent: map[*Backend]int{}}
+	p.state.Store(p.newState(backends))
 	return p
 }
 
+func (p *Pool) newState(backends []*Backend) *poolState {
+	st := &poolState{backends: backends}
+	if p.cfg.Strategy == config.LBIPHash || p.cfg.Strategy == config.LBConsistentHash {
+		st.ring = newHashRing(backends)
+	}
+	return st
+}
+
 // Backends returns the pool's backends.
-func (p *Pool) Backends() []*Backend { return p.backends }
+func (p *Pool) Backends() []*Backend { return p.state.Load().backends }
+
+// SetBackends replaces the pool's backends at once: requests that
+// already picked a backend keep it, and every pick from now on chooses
+// among backends. Service discovery calls it when a group's instances
+// change; backends must not be modified afterwards.
+func (p *Pool) SetBackends(backends []*Backend) {
+	p.state.Store(p.newState(backends))
+	p.wrrMu.Lock()
+	keep := make(map[*Backend]bool, len(backends))
+	for _, b := range backends {
+		keep[b] = true
+	}
+	for b := range p.wrrCurrent {
+		if !keep[b] {
+			delete(p.wrrCurrent, b)
+		}
+	}
+	p.wrrMu.Unlock()
+}
 
 // Route returns the pool's route label.
 func (p *Pool) Route() string { return p.cfg.Route }
 
 // Single reports whether the pool has exactly one backend.
-func (p *Pool) Single() bool { return len(p.backends) == 1 }
+func (p *Pool) Single() bool { return len(p.Backends()) == 1 }
 
 // Pick chooses a backend for r among those that are healthy, not
 // draining, and whose circuit breaker isn't open. exclude removes
@@ -93,9 +125,10 @@ func (p *Pool) Single() bool { return len(p.backends) == 1 }
 // one's breaker is refusing traffic, and ErrNoHealthyBackend when no
 // backend is healthy at all.
 func (p *Pool) Pick(r *http.Request, avoid, exclude func(*Backend) bool) (*Backend, error) {
+	st := p.state.Load()
 	var candidates, preferred []*Backend
 	healthy := 0
-	for _, b := range p.backends {
+	for _, b := range st.backends {
 		if !b.Available() {
 			continue
 		}
@@ -122,10 +155,10 @@ func (p *Pool) Pick(r *http.Request, avoid, exclude func(*Backend) bool) (*Backe
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
-	return p.choose(candidates, r), nil
+	return p.choose(st, candidates, r), nil
 }
 
-func (p *Pool) choose(c []*Backend, r *http.Request) *Backend {
+func (p *Pool) choose(st *poolState, c []*Backend, r *http.Request) *Backend {
 	switch p.cfg.Strategy {
 	case config.LBLeastConnections:
 		return p.leastConnections(c)
@@ -134,7 +167,7 @@ func (p *Pool) choose(c []*Backend, r *http.Request) *Backend {
 	case config.LBRandom:
 		return weightedRandom(c)
 	case config.LBIPHash:
-		return p.ring.lookup(ClientIP(r), c)
+		return st.ring.lookup(ClientIP(r), c)
 	case config.LBConsistentHash:
 		key := ""
 		if p.cfg.HashHeader != "" {
@@ -143,7 +176,7 @@ func (p *Pool) choose(c []*Backend, r *http.Request) *Backend {
 		if key == "" {
 			key = ClientIP(r)
 		}
-		return p.ring.lookup(key, c)
+		return st.ring.lookup(key, c)
 	default: // round_robin
 		return c[(p.rr.Add(1)-1)%uint64(len(c))]
 	}
