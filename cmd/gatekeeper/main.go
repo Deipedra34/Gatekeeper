@@ -200,7 +200,7 @@ func main() {
 	if err := gw.ShutdownMirrors(shutdownCtx); err != nil {
 		log.Printf("gatekeeper: mirrored requests did not finish in time and were cancelled: %v", err)
 	}
-	gw.Close() // stop backend health checks
+	gw.Close() // stop backend health checks and service discovery watchers
 
 	// Last, once no more requests can start: flush buffered spans to the
 	// collector. A dead collector costs at most this timeout, not a hang.

@@ -1,0 +1,53 @@
+package gateway
+
+import (
+	"fmt"
+
+	"gatekeeper/internal/config"
+)
+
+// logDiscovery logs, for each backend group that takes its backends from
+// service discovery, where it looks. It names no credentials: a Consul
+// token is only ever read from its env var or file, which are named.
+func (g *Gateway) logDiscovery(cfg *config.Config) {
+	for _, rt := range cfg.Routes {
+		if rt.Discovery != nil {
+			g.logger.Printf("discovery: route %s takes its backends from %s", rt.Label(), discoveryTarget(*rt.Discovery))
+		}
+		if ts := rt.TrafficSplit; ts != nil {
+			for _, v := range ts.Variants {
+				if v.Discovery != nil {
+					g.logger.Printf("discovery: route %s variant %s takes its backends from %s", rt.Label(), v.Name, discoveryTarget(*v.Discovery))
+				}
+			}
+		}
+		if rt.MirrorEnabled() && rt.Mirror.Discovery != nil {
+			g.logger.Printf("discovery: route %s mirrors to shadow backends from %s", rt.Label(), discoveryTarget(*rt.Mirror.Discovery))
+		}
+	}
+}
+
+// discoveryTarget describes where d looks, for the log.
+func discoveryTarget(d config.DiscoveryConfig) string {
+	var where string
+	switch d.Type {
+	case config.DiscoveryDNS:
+		where = fmt.Sprintf("dns %s %s", d.DNS.RecordType, d.DNS.Name)
+	case config.DiscoveryFile:
+		where = fmt.Sprintf("file %s", d.File.Path)
+	case config.DiscoveryConsul:
+		where = fmt.Sprintf("consul service %s at %s", d.Consul.Service, redactedTarget(d.Consul.Address))
+		if d.Consul.Datacenter != "" {
+			where += " (dc " + d.Consul.Datacenter + ")"
+		}
+	case config.DiscoveryKubernetes:
+		where = fmt.Sprintf("kubernetes service %s/%s", d.Kubernetes.Namespace, d.Kubernetes.Service)
+	default:
+		where = d.Type
+	}
+	fallback := "off"
+	if d.FallbackToStatic {
+		fallback = "on"
+	}
+	return fmt.Sprintf("%s (max_instances=%d allow_empty=%t fallback_to_static=%s)", where, d.MaxInstances, d.AllowEmpty, fallback)
+}
