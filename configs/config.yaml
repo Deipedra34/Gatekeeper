@@ -515,6 +515,54 @@ cors:
 #       latency_threshold: 200ms       # a slower shadow is a mismatch
 #       diff_buffer_size: 50           # GET /admin/v1/mirror/{route}/diffs
 #       log_mismatches: true           # redacted, rate limited
+#
+# Service discovery: a route (or a traffic_split variant, or a mirror)
+# can take its backends from DNS, a file, Consul or Kubernetes instead of
+# listing them. The registry is read in the background, never on the
+# request path; discovered backends get the same load balancing, health
+# checks, circuit breakers and metrics as listed ones. Changes are
+# diffed: new instances ramp up over slow_start, removed ones drain
+# within drain_timeout. A failing registry keeps the last known good set
+# (with fallback_to_static, the listed backends are used too), and an
+# empty result never wipes a healthy set unless allow_empty: true.
+# Discovered addresses must be IPs; loopback, link-local and cloud
+# metadata addresses (169.254.169.254, ...) are refused unless an
+# allowed_cidrs range covers them, and with allowed_cidrs set nothing
+# outside it is used. See README.md's "Service discovery" section.
+#   discovery:
+#     type: dns                        # dns, file, consul, kubernetes
+#     dns:
+#       name: api.service.internal
+#       record_type: A                 # A, AAAA, A_AAAA or SRV
+#       port: 8080                     # A/AAAA only; SRV carries its own
+#       nameservers: ["10.0.0.2:53"]   # default: /etc/resolv.conf
+#       timeout: 2s
+#       min_ttl: 5s                    # the answer's TTL, bounded
+#       max_ttl: 5m
+#       stale_ttl: 5m                  # keep the last answer this long on NXDOMAIN/SERVFAIL
+#     # file:
+#     #   path: /etc/gatekeeper/backends.yaml   # YAML or JSON, watched
+#     #   debounce: 250ms
+#     # consul:
+#     #   address: https://consul.internal:8501
+#     #   service: api
+#     #   datacenter: dc1
+#     #   tags: [v2]                   # instances must carry all of them
+#     #   token_env: CONSUL_HTTP_TOKEN # or token_file; never the token itself
+#     #   wait_time: 5m                # blocking query wait
+#     #   tls: {enabled: true, ca_file: /etc/ssl/consul-ca.pem}
+#     # kubernetes:                    # needs a build with -tags kubernetes
+#     #   namespace: default
+#     #   service: api
+#     #   port_name: http
+#     #   kubeconfig: ""               # empty: in-cluster config
+#     scheme: http                     # default: https with backend_tls
+#     refresh_interval: 30s            # file polling, retries after errors
+#     fallback_to_static: false        # serve `backends` while failing
+#     slow_start: 30s                  # ramp new instances' share up
+#     max_instances: 100               # extra instances are ignored
+#     allowed_cidrs: ["10.0.0.0/8"]    # default: any but the blocked ranges
+#     allow_empty: false               # let an empty result empty the route
 routes:
   - path_prefix: "/ws"
     target: "http://localhost:9000"
