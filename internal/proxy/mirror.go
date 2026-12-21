@@ -53,8 +53,17 @@ type mirrorRoute struct {
 	shadows *lb.Pool
 
 	// transports are the shadow backends' HTTP transports, so the router
-	// can close their idle connections when it's closed.
+	// can close their idle connections when it's closed. Discovered
+	// shadow backends add theirs as they appear, under mu.
+	mu         sync.Mutex
 	transports []*http.Transport
+
+	// set and dynamic, on a mirror whose shadow backends come from
+	// service discovery, hold those backends — in a set of the mirror's
+	// own, apart from the route's — and keep shadows in step with the
+	// discovery group.
+	set     *lb.Set
+	dynamic *dynamicPool
 
 	// headers decides which forwarded headers a mirrored request gets,
 	// and maxBody is the largest request body mirrored.
@@ -109,29 +118,58 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 			mr.variants[v] = true
 		}
 	}
+	shadowSettings := func(target *url.URL, weight int, bt config.BackendTLSConfig) func(*lb.Settings) (lb.Settings, error) {
+		return func(*lb.Settings) (lb.Settings, error) {
+			tlsCfg, err := newBackendTLSConfig(label, target.String(), bt)
+			if err != nil {
+				return lb.Settings{}, err
+			}
+			transport := newBackendTransport(tlsCfg)
+			transport.IdleConnTimeout = mirrorIdleConnTimeout
+			transport.MaxIdleConnsPerHost = cfg.MaxConcurrent
+			mr.mu.Lock()
+			mr.transports = append(mr.transports, transport)
+			mr.mu.Unlock()
+			return lb.Settings{
+				Weight: weight, Transport: transport, TLSConfig: tlsCfg,
+				Breaker: mirrorBreaker(mr.state, cfg.CircuitBreaker, lb.Label(target)),
+			}, nil
+		}
+	}
 	var backends []*lb.Backend
 	for _, bc := range cfg.EffectiveBackends() {
 		target, err := url.Parse(bc.Target)
 		if err != nil {
 			return nil, fmt.Errorf("proxy: route %s: mirror: invalid target %q: %w", label, bc.Target, err)
 		}
-		tlsCfg, err := newBackendTLSConfig(label, bc.Target, *bc.BackendTLS)
+		settings, err := shadowSettings(target, bc.Weight, *bc.BackendTLS)(nil)
 		if err != nil {
 			return nil, err
 		}
-		transport := newBackendTransport(tlsCfg)
-		transport.IdleConnTimeout = mirrorIdleConnTimeout
-		transport.MaxIdleConnsPerHost = cfg.MaxConcurrent
-		mr.transports = append(mr.transports, transport)
-		backends = append(backends, lb.NewBackend(label, target, lb.Settings{
-			Weight: bc.Weight, Transport: transport, TLSConfig: tlsCfg,
-			Breaker: mirrorBreaker(mr.state, cfg.CircuitBreaker, lb.Label(target)),
-		}))
+		backends = append(backends, lb.NewBackend(label, target, settings))
+	}
+	if cfg.Discovery != nil {
+		group := label + mirrorGroupSuffix
+		g, ok := r.discoveryGen.Group(group)
+		if !ok {
+			return nil, fmt.Errorf("proxy: route %s: no discovery group %s", label, group)
+		}
+		scheme := cfg.Discovery.EffectiveScheme(cfg.BackendTLS.Enabled)
+		mr.set = lb.NewSet(lb.NewRegistry(), nil, log.Default())
+		mr.dynamic = newDynamicPool(g, mr.set, label, scheme, cfg.Discovery.SlowStart, backends,
+			func(target *url.URL, weight int) func(*lb.Settings) (lb.Settings, error) {
+				return shadowSettings(target, weight, cfg.BackendTLS)
+			})
+		backends = mr.dynamic.initial()
 	}
 	mr.shadows = lb.NewPool(lb.PoolConfig{
 		Route:    label,
 		Strategy: cfg.EffectiveLBStrategy(),
 	}, backends, nil, log.Default())
+	if mr.dynamic != nil {
+		mr.dynamic.pool = mr.shadows
+		r.dynamic = append(r.dynamic, mr.dynamic)
+	}
 	return mr, nil
 }
 
@@ -159,6 +197,8 @@ func mirrorBreaker(state *mirror.RouteState, cb config.RouteCircuitBreaker, targ
 
 // closeIdle closes the shadow backends' idle connections.
 func (mr *mirrorRoute) closeIdle() {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
 	for _, t := range mr.transports {
 		t.CloseIdleConnections()
 	}

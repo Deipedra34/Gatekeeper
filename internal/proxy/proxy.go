@@ -372,8 +372,8 @@ func (r *Router) buildPool(rt config.Route, label, group string, m *metrics.Metr
 		}
 		scheme := rt.Discovery.EffectiveScheme(rt.BackendTLS.Enabled)
 		dp = newDynamicPool(g, r.backends, label, scheme, rt.Discovery.SlowStart, backends,
-			func(weight int) func(prev *lb.Settings) (lb.Settings, error) {
-				return backendSettings(rt, label, false, m, scheme+"://", weight, rt.BackendTLS)
+			func(target *url.URL, weight int) func(prev *lb.Settings) (lb.Settings, error) {
+				return backendSettings(rt, label, false, m, target.String(), weight, rt.BackendTLS)
 			})
 		backends = dp.initial()
 		// The cache key names the group, not its instances, which change.
@@ -433,8 +433,19 @@ func (r *Router) Activate() {
 	r.backends.Activate()
 	r.mirrorGen.Activate()
 	r.discoveryGen.Activate()
+	r.eachMirrorSet((*lb.Set).Activate)
 	for _, dp := range r.dynamic {
 		dp.start()
+	}
+}
+
+// eachMirrorSet calls fn on the backend set of every mirror whose shadow
+// backends come from service discovery.
+func (r *Router) eachMirrorSet(fn func(*lb.Set)) {
+	for i := range r.routes {
+		if mr := r.routes[i].mirror; mr != nil && mr.set != nil {
+			fn(mr.set)
+		}
 	}
 }
 
@@ -444,6 +455,7 @@ func (r *Router) Discard() {
 	r.backends.Discard()
 	r.mirrorGen.Discard()
 	r.discoveryGen.Discard()
+	r.eachMirrorSet((*lb.Set).Discard)
 }
 
 // Retire takes the router out of service in favour of next: its health
@@ -459,6 +471,7 @@ func (r *Router) Retire(next *Router) {
 		nextSet = next.backends
 	}
 	r.backends.Retire(nextSet)
+	r.eachMirrorSet(func(s *lb.Set) { s.Retire(nil) })
 }
 
 // Close stops the router's health checks and forgets its backends
@@ -472,6 +485,7 @@ func (r *Router) Close() {
 		r.discovery.Close()
 	}
 	r.backends.Close()
+	r.eachMirrorSet((*lb.Set).Close)
 	if r.ownMirrors {
 		r.mirrors.Close()
 	}

@@ -58,7 +58,7 @@ type dynamicPool struct {
 	route  string
 	scheme string
 	ramp   config.Duration
-	build  func(weight int) func(prev *lb.Settings) (lb.Settings, error)
+	build  func(target *url.URL, weight int) func(prev *lb.Settings) (lb.Settings, error)
 	static []*lb.Backend
 
 	mu       sync.Mutex
@@ -68,7 +68,7 @@ type dynamicPool struct {
 }
 
 func newDynamicPool(group *discovery.Group, set *lb.Set, route, scheme string, ramp config.Duration, static []*lb.Backend,
-	build func(weight int) func(prev *lb.Settings) (lb.Settings, error)) *dynamicPool {
+	build func(target *url.URL, weight int) func(prev *lb.Settings) (lb.Settings, error)) *dynamicPool {
 	dp := &dynamicPool{
 		group: group, set: set, route: route, scheme: scheme, ramp: ramp, build: build, static: static,
 		current: map[string]*lb.Backend{}, isStatic: map[*lb.Backend]bool{},
@@ -125,7 +125,7 @@ func (dp *dynamicPool) backendsLocked(st discovery.State) []*lb.Backend {
 		if b == nil || b.Draining() {
 			target := &url.URL{Scheme: dp.scheme, Host: inst.Address}
 			var err error
-			b, err = dp.set.Discovered(dp.route, target, dp.ramp.Duration, dp.build(inst.Weight))
+			b, err = dp.set.Discovered(dp.route, target, dp.ramp.Duration, dp.build(target, inst.Weight))
 			if err != nil {
 				log.Printf("discovery: route %s: can't add backend %s: %v", dp.route, target, err)
 				continue
