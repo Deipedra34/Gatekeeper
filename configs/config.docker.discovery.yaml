@@ -1,7 +1,8 @@
 # Gatekeeper configuration for the service discovery demo (see
 # docker-compose.discovery.yml). It's configs/config.docker.yaml plus an
 # /api/scaled route whose backends come from DNS: every replica of the
-# scaled-backend service, as Docker's embedded DNS server reports them.
+# scaled-backend service, as Docker's embedded DNS server reports them;
+# and an /api/consul route whose backends come from Consul.
 # See README.md's "Service discovery" section.
 #
 # --- based on config.docker.yaml ---
@@ -115,6 +116,27 @@ routes:
       timeout: 1s
       healthy_threshold: 1
       unhealthy_threshold: 2
+  # Backends from Consul's catalog (docker-compose.discovery.yml's
+  # consul profile): the consul-backend replicas whose health checks
+  # pass, followed with blocking queries, so a replica that stops or
+  # fails its check is gone within a second or two. Without the profile
+  # Consul is unreachable and this route has no backends.
+  - path_prefix: "/api/consul"
+    cache: {enabled: false}
+    drain_timeout: 10s
+    discovery:
+      type: consul
+      consul:
+        address: http://consul:8500
+        service: consul-backend
+        tags: [mock]
+        wait_time: 30s
+        # An ACL token would be read from the environment or a file, never
+        # written here:
+        # token_env: CONSUL_HTTP_TOKEN
+      refresh_interval: 5s
+      slow_start: 10s
+      allowed_cidrs: ["172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"]
   # WebSocket echo endpoint on the mock backend (/ws/echo). Try it with
   # `websocat -H "X-API-Key: demo-free-key" ws://localhost:8080/ws/echo`.
   - path_prefix: "/ws"

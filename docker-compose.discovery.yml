@@ -17,6 +17,15 @@
 #   docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up -d --scale scaled-backend=5
 #   curl -s localhost:8080/metrics | grep gatekeeper_discovery_instances
 #
+# With the consul profile, a Consul dev agent and a consul-backend
+# service whose replicas register themselves in it also start, and the
+# /api/consul route follows the replicas Consul reports healthy:
+#   docker-compose -f docker-compose.yml -f docker-compose.discovery.yml --profile consul up --build --scale consul-backend=2
+#   curl -s localhost:8080/api/consul/hi -H "X-API-Key: demo-premium-key" | jq -r .instance
+#   open http://localhost:8500 (the Consul UI)
+# Without the profile, /api/consul answers 503 (no backends) and the
+# gateway logs that it can't reach Consul; nothing else is affected.
+#
 # See README.md's "Service discovery" section for the full demo.
 
 services:
@@ -28,6 +37,29 @@ services:
     restart: unless-stopped
     expose:
       - "9000"
+
+  # Consul in dev mode: in-memory, no ACLs, UI on the host's port 8500.
+  # Never run -dev anywhere real.
+  consul:
+    image: hashicorp/consul:1.20
+    profiles: ["consul"]
+    restart: unless-stopped
+    command: ["agent", "-dev", "-client", "0.0.0.0", "-log-level", "warn"]
+    ports:
+      - "8500:8500"
+
+  # Replicas of the mock backend that register themselves in Consul with
+  # an HTTP health check, and deregister when stopped.
+  consul-backend:
+    build:
+      context: ./mockbackend
+    profiles: ["consul"]
+    restart: unless-stopped
+    expose:
+      - "9000"
+    environment:
+      CONSUL_HTTP_ADDR: http://consul:8500
+      CONSUL_SERVICE: consul-backend
 
   gatekeeper:
     depends_on:
