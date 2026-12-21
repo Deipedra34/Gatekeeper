@@ -1,0 +1,239 @@
+package discovery
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"gatekeeper/internal/config"
+)
+
+// ErrEmptyRefused is a group's last error after it refused an empty
+// result (allow_empty is off).
+var ErrEmptyRefused = errors.New("discovery: empty result refused (allow_empty is false); keeping the current backends")
+
+// State is what a group's load balancer pools should serve.
+type State struct {
+	// Instances are the discovered instances in use, normalized.
+	Instances []Instance
+	// Static reports whether the group's static backends are in use too:
+	// until the first successful discovery, and, with
+	// fallback_to_static, while discovery is failing.
+	Static bool
+}
+
+func (s State) equal(o State) bool {
+	return s.Static == o.Static && Compare(s.Instances, o.Instances).Empty()
+}
+
+// Status is a group's state and history, for the admin API.
+type Status struct {
+	Group       string
+	Type        string
+	State       State
+	LastRefresh time.Time
+	LastSuccess time.Time
+	LastError   string
+	Refreshes   uint64
+	Failures    uint64
+	// EmptyRejected counts empty results refused; Rejected counts
+	// refused addresses by reason.
+	EmptyRejected uint64
+	Rejected      map[string]uint64
+}
+
+// Group keeps one backend group's instances in step with its source.
+type Group struct {
+	name   string
+	cfg    config.DiscoveryConfig
+	source Source
+	policy *AddressPolicy
+
+	mu          sync.Mutex
+	state       State
+	succeeded   bool
+	lastRefresh time.Time
+	lastSuccess time.Time
+	lastErr     error
+	refreshes   uint64
+	failures    uint64
+	empty       uint64
+	rejected    map[string]uint64
+	subs        map[int]func(State)
+	nextSub     int
+
+	first     chan struct{}
+	firstOnce sync.Once
+	cancel    context.CancelFunc
+	done      chan struct{}
+}
+
+// newGroup builds a group named name over src, not yet running.
+func newGroup(name string, cfg config.DiscoveryConfig, src Source) (*Group, error) {
+	policy, err := NewAddressPolicy(cfg.AllowedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	return &Group{
+		name: name, cfg: cfg, source: src, policy: policy,
+		state:    State{Static: true},
+		rejected: map[string]uint64{},
+		subs:     map[int]func(State){},
+		first:    make(chan struct{}),
+		done:     make(chan struct{}),
+	}, nil
+}
+
+// Name returns the group's name.
+func (g *Group) Name() string { return g.name }
+
+// Config returns the group's discovery config.
+func (g *Group) Config() config.DiscoveryConfig { return g.cfg }
+
+// start runs the source in the background.
+func (g *Group) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	g.cancel = cancel
+	go func() {
+		defer close(g.done)
+		g.source.Run(ctx, nil, g.handle)
+	}()
+}
+
+// stop ends the source and waits for it to return.
+func (g *Group) stop() {
+	if g.cancel == nil {
+		return
+	}
+	g.cancel()
+	<-g.done
+}
+
+// waitFirst waits until the source's first result is in, or ctx ends.
+func (g *Group) waitFirst(ctx context.Context) {
+	select {
+	case <-g.first:
+	case <-ctx.Done():
+	}
+}
+
+// State returns what the group's pools should serve now.
+func (g *Group) State() State {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state
+}
+
+// Subscribe calls fn with every new state from now on and returns the
+// current one; cancel stops the calls. fn runs on the group's goroutine,
+// one call at a time, and must not block.
+func (g *Group) Subscribe(fn func(State)) (current State, cancel func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	id := g.nextSub
+	g.nextSub++
+	g.subs[id] = fn
+	return g.state, func() {
+		g.mu.Lock()
+		delete(g.subs, id)
+		g.mu.Unlock()
+	}
+}
+
+// Status returns the group's state and history.
+func (g *Group) Status() Status {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := Status{
+		Group: g.name, Type: g.cfg.Type, State: g.state,
+		LastRefresh: g.lastRefresh, LastSuccess: g.lastSuccess,
+		Refreshes: g.refreshes, Failures: g.failures, EmptyRejected: g.empty,
+		Rejected: make(map[string]uint64, len(g.rejected)),
+	}
+	if g.lastErr != nil {
+		st.LastError = g.lastErr.Error()
+	}
+	for k, v := range g.rejected {
+		st.Rejected[k] = v
+	}
+	return st
+}
+
+// handle applies one source result:
+//
+//   - an error keeps the current instances (adding the static backends
+//     with fallback_to_static);
+//   - a result that is empty once refused addresses are dropped (or an
+//     error past the source's stale period) empties the group only with
+//     allow_empty, and is otherwise refused, keeping the current
+//     instances;
+//   - anything else replaces the instances, capped at max_instances.
+func (g *Group) handle(u Update) {
+	now := time.Now()
+	g.mu.Lock()
+	g.lastRefresh = now
+	g.refreshes++
+	next := g.state
+	if u.Err != nil {
+		g.failures++
+		g.lastErr = u.Err
+	}
+	switch {
+	case u.Err != nil && !u.Expired:
+		next.Static = g.cfg.FallbackToStatic || !g.succeeded
+	default:
+		insts := g.filterLocked(u.Instances)
+		switch {
+		case len(insts) > 0:
+			next = State{Instances: insts}
+			g.succeeded, g.lastSuccess, g.lastErr = true, now, nil
+		case g.cfg.AllowEmpty:
+			next = State{Static: g.cfg.FallbackToStatic}
+			g.succeeded = true
+			if u.Err == nil {
+				g.lastSuccess, g.lastErr = now, nil
+			}
+		default:
+			g.empty++
+			if u.Err == nil {
+				g.lastErr = ErrEmptyRefused
+			}
+			next.Static = g.cfg.FallbackToStatic || !g.succeeded
+		}
+	}
+	var subs []func(State)
+	if !next.equal(g.state) {
+		g.state = next
+		for _, fn := range g.subs {
+			subs = append(subs, fn)
+		}
+	}
+	g.mu.Unlock()
+	for _, fn := range subs {
+		fn(next)
+	}
+	g.firstOnce.Do(func() { close(g.first) })
+}
+
+// filterLocked drops addresses the policy refuses, normalizes the rest,
+// and keeps at most max_instances of them.
+func (g *Group) filterLocked(in []Instance) []Instance {
+	ok := make([]Instance, 0, len(in))
+	for _, inst := range in {
+		addr, reason := g.policy.Check(inst.Address)
+		if reason != "" {
+			g.rejected[reason]++
+			continue
+		}
+		inst.Address = addr
+		inst.Tags = slices.Clone(inst.Tags)
+		ok = append(ok, inst)
+	}
+	ok = Normalize(ok)
+	if len(ok) > g.cfg.MaxInstances {
+		ok = ok[:g.cfg.MaxInstances]
+	}
+	return ok
+}
