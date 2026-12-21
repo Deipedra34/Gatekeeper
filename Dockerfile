@@ -26,7 +26,11 @@ ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath \
+# Extra Go build tags: "kubernetes" links Kubernetes service discovery
+# (and client-go) into the binary.
+ARG BUILD_TAGS=""
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -tags "${BUILD_TAGS}" \
     -ldflags="-s -w -X gatekeeper/internal/version.Version=${VERSION} -X gatekeeper/internal/version.Commit=${COMMIT} -X gatekeeper/internal/version.Date=${DATE}" \
     -o /out/gatekeeper ./cmd/gatekeeper
 
