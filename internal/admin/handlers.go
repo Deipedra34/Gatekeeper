@@ -46,6 +46,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /admin/v1/routes/{route}/split", s.postSplit)           // dry_run
 	s.mux.HandleFunc("POST /admin/v1/faults", s.createFault)                       // dry_run
 	s.mux.HandleFunc("DELETE /admin/v1/faults/{id}", s.deleteFault)                // dry_run
+	s.mux.HandleFunc("POST /admin/v1/discovery/{group}/refresh", s.refreshDiscovery)
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {

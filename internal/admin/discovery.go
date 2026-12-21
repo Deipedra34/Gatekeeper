@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -71,4 +73,44 @@ func (s *Server) listDiscovery(w http.ResponseWriter, _ *http.Request) {
 		groups = append(groups, newDiscoveryGroup(g.Status()))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+// discoveryRefreshWait bounds how long POST
+// /admin/v1/discovery/{group}/refresh waits for the forced lookup.
+const discoveryRefreshWait = 10 * time.Second
+
+// findDiscoveryGroup resolves the {group} path segment: the group's id
+// (see GET /admin/v1/discovery), or its name URL-escaped ("%2Fapi",
+// "%2Fapi%23mirror"), or its name without the leading slash.
+func (s *Server) findDiscoveryGroup(name string) (*discovery.Group, bool) {
+	for _, g := range s.gw.Discovery().Groups() {
+		n := g.Name()
+		if n == name || n == "/"+name || routeID(n) == name {
+			return g, true
+		}
+	}
+	return nil, false
+}
+
+// refreshDiscovery serves POST /admin/v1/discovery/{group}/refresh: it
+// makes the group look again at once, waits a little for the result,
+// and returns the group's status afterwards.
+func (s *Server) refreshDiscovery(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("group")
+	g, ok := s.findDiscoveryGroup(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, codeNotFound, "no discovery group "+name+"; see GET /admin/v1/discovery for the groups and their ids")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), discoveryRefreshWait)
+	defer cancel()
+	st, err := g.Refresh(ctx)
+	completed := err == nil
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusConflict, codeConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"action": "discovery.refresh", "completed": completed, "group": newDiscoveryGroup(st),
+	})
 }
