@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"time"
 
@@ -169,9 +170,7 @@ func resolveIPs(ctx context.Context, r resolver, name, recordType string, port i
 		}
 		for _, a := range answers {
 			out = append(out, Instance{Address: net.JoinHostPort(a.IP.String(), portS), Weight: 1})
-			if ttl < 0 || a.TTL < ttl {
-				ttl = a.TTL
-			}
+			ttl = minTTL(ttl, a.TTL)
 		}
 	}
 	if len(out) == 0 {
@@ -181,4 +180,115 @@ func resolveIPs(ctx context.Context, r resolver, name, recordType string, port i
 		return nil, 0, fmt.Errorf("%s %s: %w", recordType, name, ErrNoAnswer)
 	}
 	return out, ttl, nil
+}
+
+// srvAnswer is one SRV record, with the addresses of its target the
+// nameserver included in the additional section, if any.
+type srvAnswer struct {
+	Target   string
+	Port     uint16
+	Priority uint16
+	Weight   uint16
+	TTL      time.Duration
+	IPs      []ipAnswer
+}
+
+// srvResolver is a resolver that also looks up SRV records.
+type srvResolver interface {
+	resolver
+	LookupSRV(ctx context.Context, name string) ([]srvAnswer, error)
+}
+
+// LookupSRV implements srvResolver.
+func (c *dnsClient) LookupSRV(ctx context.Context, name string) ([]srvAnswer, error) {
+	resp, err := c.exchange(ctx, name, dns.TypeSRV)
+	if err != nil {
+		return nil, err
+	}
+	extra := map[string][]ipAnswer{}
+	for _, rr := range resp.Extra {
+		name := dns.CanonicalName(rr.Header().Name)
+		extra[name] = append(extra[name], ipAnswers([]dns.RR{rr}, rr.Header().Rrtype)...)
+	}
+	var out []srvAnswer
+	for _, rr := range resp.Answer {
+		srv, ok := rr.(*dns.SRV)
+		if !ok {
+			continue
+		}
+		out = append(out, srvAnswer{
+			Target: srv.Target, Port: srv.Port, Priority: srv.Priority, Weight: srv.Weight,
+			TTL: time.Duration(srv.Hdr.Ttl) * time.Second,
+			IPs: extra[dns.CanonicalName(srv.Target)],
+		})
+	}
+	return out, nil
+}
+
+// resolveSRV looks up name's SRV records and returns an instance per
+// address of each target of the most preferred (lowest) priority, with
+// the target's port and weight; the other priorities are backups the
+// gateway doesn't use while a preferred target resolves. A target whose
+// addresses weren't in the answer is looked up (A and AAAA). The TTL is
+// the smallest of every record used.
+func resolveSRV(ctx context.Context, r srvResolver, name string) ([]Instance, time.Duration, error) {
+	records, err := r.LookupSRV(ctx, name)
+	if err != nil {
+		return nil, 0, fmt.Errorf("SRV %s: %w", name, err)
+	}
+	byPriority := map[uint16][]srvAnswer{}
+	var priorities []uint16
+	for _, rec := range records {
+		if rec.Target == "." || rec.Port == 0 {
+			continue // "service not available here" (RFC 2782)
+		}
+		if _, seen := byPriority[rec.Priority]; !seen {
+			priorities = append(priorities, rec.Priority)
+		}
+		byPriority[rec.Priority] = append(byPriority[rec.Priority], rec)
+	}
+	slices.Sort(priorities)
+	var errs []error
+	for _, prio := range priorities {
+		var out []Instance
+		ttl := time.Duration(-1)
+		for _, rec := range byPriority[prio] {
+			ips := rec.IPs
+			if len(ips) == 0 {
+				for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+					answers, err := r.LookupIP(ctx, rec.Target, qt)
+					if err != nil {
+						errs = append(errs, fmt.Errorf("%s %s: %w", dns.TypeToString[qt], rec.Target, err))
+						continue
+					}
+					ips = append(ips, answers...)
+				}
+			}
+			for _, ip := range ips {
+				out = append(out, Instance{
+					Address:  net.JoinHostPort(ip.IP.String(), strconv.Itoa(int(rec.Port))),
+					Weight:   max(int(rec.Weight), 1),
+					Priority: int(prio),
+				})
+				ttl = minTTL(ttl, ip.TTL)
+			}
+			if len(ips) > 0 {
+				ttl = minTTL(ttl, rec.TTL)
+			}
+		}
+		if len(out) > 0 {
+			return out, ttl, nil
+		}
+	}
+	if len(errs) > 0 {
+		return nil, 0, fmt.Errorf("SRV %s: no target resolved: %w", name, errors.Join(errs...))
+	}
+	return nil, 0, fmt.Errorf("SRV %s: %w", name, ErrNoAnswer)
+}
+
+func minTTL(a, b time.Duration) time.Duration {
+	if a < 0 || b < a {
+		return b
+	}
+	return a
 }
