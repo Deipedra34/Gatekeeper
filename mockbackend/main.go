@@ -19,6 +19,10 @@
 //	POST /_admin/recover  back to normal
 //	GET  /_admin/status   current mode
 //
+// With CONSUL_HTTP_ADDR set, it registers itself in Consul, with a
+// health check on /health, for the Consul discovery demo (see
+// consul.go).
+//
 // It's also a mock OAuth2 authorization server for introspection demos:
 // /_oauth/tokens issues opaque tokens with the scopes, expiry, and active
 // state asked for, and /oauth/introspect answers RFC 7662 introspection
@@ -126,6 +130,8 @@ func main() {
 	http.HandleFunc("/_oauth/tokens", handleIssueToken)
 	http.HandleFunc("/_oauth/revoke", handleRevokeToken)
 	http.HandleFunc("/oauth/introspect", handleIntrospect)
+
+	registerWithConsul(port)
 
 	addr := ":" + port
 	log.Printf("mock-backend %s: listening on %s", instance, addr)
