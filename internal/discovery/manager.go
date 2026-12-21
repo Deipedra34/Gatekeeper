@@ -63,6 +63,9 @@ func NewManager(logger *log.Logger, opts ...ManagerOption) *Manager {
 	for _, opt := range opts {
 		opt(m)
 	}
+	if m.obs == nil {
+		m.obs = nopObserver{}
+	}
 	return m
 }
 
@@ -143,6 +146,9 @@ func (gen *Generation) Activate() {
 		if gen.groups[name] != g {
 			g.stop()
 		}
+		if _, kept := gen.groups[name]; !kept {
+			m.obs.Stopped(name, g.cfg.Type)
+		}
 	}
 }
 
@@ -157,6 +163,9 @@ func (gen *Generation) Discard() {
 func (gen *Generation) discardLocked() {
 	for _, g := range gen.created {
 		g.stop()
+		if _, live := gen.m.live[g.name]; !live {
+			gen.m.obs.Stopped(g.name, g.cfg.Type)
+		}
 	}
 	gen.created = nil
 }
@@ -201,7 +210,8 @@ func (m *Manager) Close() {
 	m.live = map[string]*Group{}
 	m.closed = true
 	m.mu.Unlock()
-	for _, g := range live {
+	for name, g := range live {
 		g.stop()
+		m.obs.Stopped(name, g.cfg.Type)
 	}
 }

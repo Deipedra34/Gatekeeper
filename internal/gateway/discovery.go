@@ -23,6 +23,17 @@ func (d discoveryMetrics) Refreshed(group, source string, ok bool, at time.Time)
 	d.m.DiscoveryRefreshes.WithLabelValues(group, source, result).Inc()
 }
 
+func (d discoveryMetrics) Changed(group, source string, instances, added, removed int) {
+	d.m.DiscoveryInstances.WithLabelValues(group, source).Set(float64(instances))
+	d.m.DiscoveryChanges.WithLabelValues(group, source, "added").Add(float64(added))
+	d.m.DiscoveryChanges.WithLabelValues(group, source, "removed").Add(float64(removed))
+}
+
+func (d discoveryMetrics) Stopped(group, source string) {
+	d.m.DiscoveryInstances.DeleteLabelValues(group, source)
+	d.m.DiscoveryLastSuccess.DeleteLabelValues(group, source)
+}
+
 // logDiscovery logs, for each backend group that takes its backends from
 // service discovery, where it looks. It names no credentials: a Consul
 // token is only ever read from its env var or file, which are named.

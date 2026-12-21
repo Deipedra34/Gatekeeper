@@ -9,9 +9,19 @@ type Observer interface {
 	// the group a usable set of instances (an empty one included, with
 	// allow_empty), at the time it came in.
 	Refreshed(group, source string, ok bool, at time.Time)
+
+	// Changed reports a change to group's instances: how many it has
+	// now, and how many were added and removed.
+	Changed(group, source string, instances, added, removed int)
+
+	// Stopped reports that group stopped (a reload dropped or replaced
+	// it, or shutdown), so its gauges can go.
+	Stopped(group, source string)
 }
 
 // nopObserver observes nothing.
 type nopObserver struct{}
 
 func (nopObserver) Refreshed(string, string, bool, time.Time) {}
+func (nopObserver) Changed(string, string, int, int, int)     {}
+func (nopObserver) Stopped(string, string)                    {}

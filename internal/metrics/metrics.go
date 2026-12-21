@@ -308,6 +308,13 @@ type Metrics struct {
 	DiscoveryRefreshes   *prometheus.CounterVec
 	DiscoveryLastSuccess *prometheus.GaugeVec
 
+	// DiscoveryInstances is how many instances each backend group has
+	// discovered (after address filtering and max_instances), by group
+	// and source. DiscoveryChanges counts instances added and removed,
+	// by group, source, and change ("added", "removed").
+	DiscoveryInstances *prometheus.GaugeVec
+	DiscoveryChanges   *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -923,6 +930,14 @@ func New() *Metrics {
 			Name: "gatekeeper_discovery_last_success_timestamp_seconds",
 			Help: "Unix time of each backend group's last successful service discovery refresh, by group and source.",
 		}, []string{"group", "source"}),
+		DiscoveryInstances: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gatekeeper_discovery_instances",
+			Help: "Number of instances each backend group has discovered, by group and source.",
+		}, []string{"group", "source"}),
+		DiscoveryChanges: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_discovery_instance_changes_total",
+			Help: "Total number of discovered instances added to and removed from backend groups, by group, source, and change (added, removed).",
+		}, []string{"group", "source", "change"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1003,6 +1018,8 @@ func New() *Metrics {
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
 		m.DiscoveryRefreshes,
 		m.DiscoveryLastSuccess,
+		m.DiscoveryInstances,
+		m.DiscoveryChanges,
 	)
 
 	return m

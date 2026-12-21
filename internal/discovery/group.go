@@ -239,7 +239,10 @@ func (g *Group) handle(u Update) {
 	close(g.tick)
 	g.tick = make(chan struct{})
 	var subs []func(State)
-	if !next.equal(g.state) {
+	var diff Diff
+	changed := !next.equal(g.state)
+	if changed {
+		diff = Compare(g.state.Instances, next.Instances)
 		g.state = next
 		for _, fn := range g.subs {
 			subs = append(subs, fn)
@@ -247,6 +250,9 @@ func (g *Group) handle(u Update) {
 	}
 	g.mu.Unlock()
 	g.obs.Refreshed(g.name, g.cfg.Type, ok, now)
+	if changed {
+		g.obs.Changed(g.name, g.cfg.Type, len(next.Instances), len(diff.Added), len(diff.Removed))
+	}
 	for _, fn := range subs {
 		fn(next)
 	}
