@@ -51,6 +51,7 @@ type Group struct {
 	cfg    config.DiscoveryConfig
 	source Source
 	policy *AddressPolicy
+	obs    Observer
 
 	mu          sync.Mutex
 	state       State
@@ -77,13 +78,16 @@ type Group struct {
 }
 
 // newGroup builds a group named name over src, not yet running.
-func newGroup(name string, cfg config.DiscoveryConfig, src Source) (*Group, error) {
+func newGroup(name string, cfg config.DiscoveryConfig, src Source, obs Observer) (*Group, error) {
 	policy, err := NewAddressPolicy(cfg.AllowedCIDRs)
 	if err != nil {
 		return nil, err
 	}
+	if obs == nil {
+		obs = nopObserver{}
+	}
 	return &Group{
-		name: name, cfg: cfg, source: src, policy: policy,
+		name: name, cfg: cfg, source: src, policy: policy, obs: obs,
 		state:    State{Static: true},
 		rejected: map[string]uint64{},
 		subs:     map[int]func(State){},
@@ -231,6 +235,7 @@ func (g *Group) handle(u Update) {
 			next.Static = g.cfg.FallbackToStatic || !g.succeeded
 		}
 	}
+	ok := g.lastSuccess.Equal(now)
 	close(g.tick)
 	g.tick = make(chan struct{})
 	var subs []func(State)
@@ -241,6 +246,7 @@ func (g *Group) handle(u Update) {
 		}
 	}
 	g.mu.Unlock()
+	g.obs.Refreshed(g.name, g.cfg.Type, ok, now)
 	for _, fn := range subs {
 		fn(next)
 	}

@@ -300,6 +300,14 @@ type Metrics struct {
 
 	mirrors *mirrorCollector
 
+	// DiscoveryRefreshes counts service discovery results, by backend
+	// group, source (dns, file, consul, kubernetes), and result: "success"
+	// (a usable set of instances) or "failure" (an error, or an empty
+	// result refused). DiscoveryLastSuccess is the Unix time of each
+	// group's last successful refresh.
+	DiscoveryRefreshes   *prometheus.CounterVec
+	DiscoveryLastSuccess *prometheus.GaugeVec
+
 	backends *backendCollector
 }
 
@@ -907,6 +915,14 @@ func New() *Metrics {
 			breaker: prometheus.NewDesc("gatekeeper_mirror_circuit_breaker_state",
 				"Shadow backend circuit breaker state: 0=closed, 1=open, 2=half-open, by route and shadow backend.", []string{"route", "backend"}, nil),
 		},
+		DiscoveryRefreshes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_discovery_refreshes_total",
+			Help: "Total number of service discovery results, by backend group, source, and result (success, failure).",
+		}, []string{"group", "source", "result"}),
+		DiscoveryLastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gatekeeper_discovery_last_success_timestamp_seconds",
+			Help: "Unix time of each backend group's last successful service discovery refresh, by group and source.",
+		}, []string{"group", "source"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -985,6 +1001,8 @@ func New() *Metrics {
 		m.backends,
 		prometheus.NewGoCollector(),
 		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
+		m.DiscoveryRefreshes,
+		m.DiscoveryLastSuccess,
 	)
 
 	return m

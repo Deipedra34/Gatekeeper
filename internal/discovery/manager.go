@@ -33,6 +33,7 @@ type GroupSpec struct {
 type Manager struct {
 	logger      *log.Logger
 	initialWait time.Duration
+	obs         Observer
 
 	mu     sync.Mutex
 	live   map[string]*Group
@@ -46,6 +47,11 @@ type ManagerOption func(*Manager)
 // results (DefaultInitialWait by default).
 func WithInitialWait(d time.Duration) ManagerOption {
 	return func(m *Manager) { m.initialWait = d }
+}
+
+// WithObserver tells obs what the manager's groups do, for metrics.
+func WithObserver(obs Observer) ManagerOption {
+	return func(m *Manager) { m.obs = obs }
 }
 
 // NewManager returns a manager with no groups.
@@ -94,7 +100,7 @@ func (m *Manager) Prepare(specs []GroupSpec) (*Generation, error) {
 			gen.discardLocked()
 			return nil, fmt.Errorf("discovery: group %s: %w", spec.Name, err)
 		}
-		g, err := newGroup(spec.Name, cfg, src)
+		g, err := newGroup(spec.Name, cfg, src, m.obs)
 		if err != nil {
 			gen.discardLocked()
 			return nil, fmt.Errorf("discovery: group %s: %w", spec.Name, err)

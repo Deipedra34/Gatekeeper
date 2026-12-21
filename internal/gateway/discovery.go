@@ -2,9 +2,26 @@ package gateway
 
 import (
 	"fmt"
+	"time"
 
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/discovery"
+	"gatekeeper/internal/metrics"
 )
+
+// discoveryMetrics reports what the discovery groups do to /metrics.
+type discoveryMetrics struct{ m *metrics.Metrics }
+
+var _ discovery.Observer = discoveryMetrics{}
+
+func (d discoveryMetrics) Refreshed(group, source string, ok bool, at time.Time) {
+	result := "failure"
+	if ok {
+		result = "success"
+		d.m.DiscoveryLastSuccess.WithLabelValues(group, source).Set(float64(at.UnixNano()) / 1e9)
+	}
+	d.m.DiscoveryRefreshes.WithLabelValues(group, source, result).Inc()
+}
 
 // logDiscovery logs, for each backend group that takes its backends from
 // service discovery, where it looks. It names no credentials: a Consul

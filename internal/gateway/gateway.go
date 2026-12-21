@@ -170,8 +170,12 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 
 		introspectionStats: introspection.NewStats(),
 		mirrors:            mirror.NewHub(logger),
-		discovery:          discovery.NewManager(logger),
 	}
+	var obs discovery.Observer
+	if m != nil {
+		obs = discoveryMetrics{m}
+	}
+	g.discovery = discovery.NewManager(logger, discovery.WithObserver(obs))
 	g.splits = split.NewRegistry(split.WithEvents(g.onSplitEvent))
 	g.faults = fault.NewRegistry(fault.WithEvents(g.onFaultEvent))
 	if m != nil {
