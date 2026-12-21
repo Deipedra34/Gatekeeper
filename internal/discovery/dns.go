@@ -12,6 +12,12 @@ type dnsSource struct {
 	cfg      config.DNSDiscovery
 	retry    time.Duration // refresh_interval: how soon to retry a failure
 	resolver srvResolver
+	now      func() time.Time
+
+	// failingSince is when lookups started failing (zero while they
+	// succeed); answered is whether any lookup has succeeded yet.
+	failingSince time.Time
+	answered     bool
 }
 
 // boundTTL is how long an answer with the given TTL is used before it's
@@ -41,4 +47,23 @@ func (s *dnsSource) lookup(ctx context.Context) ([]Instance, time.Duration, erro
 		return nil, 0, err
 	}
 	return insts, boundTTL(ttl, s.cfg.MinTTL.Duration, s.cfg.MaxTTL.Duration), nil
+}
+
+// result turns one lookup's outcome into the Update to emit. A failed
+// lookup (NXDOMAIN, SERVFAIL, a timeout, or an answer without records)
+// leaves the group on its last good answer for stale_ttl, counted from
+// the first failure; after that the failure is reported as expired, and
+// the group treats it as an empty result, which only allow_empty lets
+// through.
+func (s *dnsSource) result(insts []Instance, err error) Update {
+	now := s.now()
+	if err == nil {
+		s.failingSince, s.answered = time.Time{}, true
+		return Update{Instances: insts}
+	}
+	if s.failingSince.IsZero() {
+		s.failingSince = now
+	}
+	expired := s.answered && now.Sub(s.failingSince) > s.cfg.StaleTTL.Duration
+	return Update{Err: err, Expired: expired}
 }
