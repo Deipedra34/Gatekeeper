@@ -19,3 +19,4 @@ format: Title, Status, Context, Decision, Consequences.
 14. [gRPC: a transparent, per-route relay with gateway errors as gRPC statuses](0014-grpc-transparent-proxy.md)
 15. [Response compression: in the router, outside the cache, gzip and brotli at moderate levels](0015-response-compression.md)
 16. [Request mirroring: fire-and-forget after the response, credentials stripped by default](0016-request-mirroring.md)
+17. [Service discovery: background sources, diffed swaps, slow start, and refusing empty results](0017-service-discovery.md)

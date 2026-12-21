@@ -40,6 +40,7 @@ I built it as a reference implementation more than a one-off tool. All three rat
 - **OpenAPI request validation.** Optional per-route checks against an OpenAPI 3.x spec (YAML or JSON) with [kin-openapi](https://github.com/getkin/kin-openapi): the operation, path, query, and header parameters, and the JSON body, with types, required fields, enums, formats, bounds, and patterns. `enforce` mode answers invalid requests with a 400 (or 422) listing which fields failed, never echoing values, before they reach the cache, circuit breaker, or backend. `report_only` logs and counts them and forwards them anyway. Paths are matched after `strip_prefix` and `rewrite`, bodies are read within a size limit and restored intact, and nesting depth and validation time are bounded. Credentials are left to auth. Specs reload with the config, and an invalid one keeps the old. Includes metrics, a span attribute, rate-limited logs, Grafana panels, and an admin endpoint.
 - **Response compression.** Optional per-route gzip and brotli, negotiated from `Accept-Encoding` with q-values, with `Vary` appended, `Content-Length` dropped, and strong ETags made weak. Responses that are small, already encoded, of an incompressible type, marked `no-transform`, partial, streamed, or answers to HEAD and 304 are passed through, and so are WebSockets, gRPC, health checks, and metrics. The cache stores one uncompressed copy that serves every encoding. BREACH controls (`skip_paths`, `skip_when_authenticated`), optional inflation of gzip request bodies within a size limit, and metrics by route, algorithm, and skip reason, span attributes, a log field, and Grafana panels.
 - **Request mirroring.** Optional per-route shadowing of a sampled share of requests to other backends, fire-and-forget from a bounded worker pool after the client's response, with drops counted when the queue is full. Safe methods only unless `allow_unsafe_methods` (with a loud warning), credentials stripped unless `forward_credentials`, body size caps, mirror ID headers, and `host_override`. Rejected requests, cache hits, faults, WebSockets, gRPC, health checks, and metrics are never mirrored, and copies use no rate-limit tokens. Shadows get their own load balancer, circuit breaker, and `auto_disable` guard. Optional comparison of status, headers, and bodies (exact or JSON with `ignore_fields`) and latency, with redacted, rate-limited mismatch logs and an admin endpoint, plus metrics, a tracing span, a log field, and Grafana panels.
+- **Service discovery.** Optional per-route backends from DNS (A, AAAA, and SRV with priorities and weights, TTL-bounded), a watched YAML or JSON file, Consul (blocking queries on passing instances, ACL token from env or file only), or Kubernetes EndpointSlices (ready endpoints only, behind the `kubernetes` build tag). Lookups run in the background and are never on the request path. Changes are diffed, new instances ramp up over `slow_start`, and removed ones drain. A failing registry keeps the last known good set, and an empty result never wipes a healthy one unless `allow_empty`. Loopback, link-local, and cloud metadata addresses are refused unless explicitly allowed. Admin endpoints, metrics, a span attribute, and Grafana panels.
 - **Graceful degradation.** If Redis goes down — at startup or mid-run — Gatekeeper falls back to in-memory limiting and logs a warning instead of taking the gateway down with it.
 
 ## Installation
@@ -2774,6 +2775,169 @@ curl -s localhost:8080/api/users -H "X-API-Key: demo-free-key" > /dev/null
 curl -s localhost:8080/metrics | grep gatekeeper_mirror_
 ```
 
+## Service discovery
+
+A route can take its backends from a service registry instead of a fixed `backends` list. Four sources are supported: DNS (A, AAAA and SRV records), a watched YAML or JSON file, Consul's health API, and Kubernetes EndpointSlices. Discovered backends are ordinary backends from then on. They get the route's load balancing strategy, active and passive health checks, a circuit breaker each, the per-backend metrics, and the admin API's drain and enable actions. Traffic split variants and mirror shadows can use discovery too.
+
+Discovery runs in the background. A request never waits for a lookup: it uses whatever the last lookup found, swapped into the pool atomically. **A route without a `discovery` section works exactly as before**: no watcher, no goroutine, the same request path. See [ADR 17](docs/adr/0017-service-discovery.md) for the design.
+
+### Configuration
+
+The common settings, with their defaults:
+
+```yaml
+routes:
+  - path_prefix: "/api"
+    drain_timeout: 30s             # how long a removed instance's requests get to finish
+    discovery:
+      type: dns                    # dns, file, consul or kubernetes, with the matching block below
+      refresh_interval: 30s        # file polling, and the retry interval after a failure
+      fallback_to_static: false    # also serve `backends` while discovery is failing
+      slow_start: 0s               # ramp a new instance's share of traffic up over this long
+      max_instances: 100           # instances past this many (in address order) are ignored
+      allowed_cidrs: []            # if set, only addresses in these ranges are used
+      allow_empty: false           # let an empty result empty the route
+      scheme: ""                   # http, or https when backend_tls is enabled
+    backends:                      # optional static backends: used until the first result,
+      - target: "http://10.0.0.9:8080"  # and with fallback_to_static while discovery fails
+```
+
+**DNS.** A, AAAA, both (`A_AAAA`), or SRV records. The gateway asks the nameservers itself, so it sees each record's TTL and can tell NXDOMAIN from SERVFAIL. An answer is used for its TTL, bounded by `min_ttl` and `max_ttl`. With SRV, the lowest priority whose targets resolve is used, each target weighted by its SRV weight (so use a weighted strategy such as `weighted_round_robin`). The higher priorities are backups, used only while no preferred target resolves.
+
+```yaml
+    discovery:
+      type: dns
+      dns:
+        name: api.service.internal     # for SRV: _http._tcp.api.service.internal
+        record_type: A                 # A, AAAA, A_AAAA or SRV
+        port: 8080                     # A/AAAA only; SRV records carry their ports
+        nameservers: ["10.0.0.2:53"]   # default: /etc/resolv.conf
+        timeout: 2s
+        min_ttl: 5s
+        max_ttl: 5m
+        stale_ttl: 5m                  # keep the last answer this long while lookups fail
+```
+
+**File.** A YAML or JSON file listing the backends. It's watched with fsnotify (the directory, so an atomic rename over the file is seen), and polled every `refresh_interval` where fsnotify isn't available. Changes are debounced, so a file written in several steps is read once, after the last one.
+
+```yaml
+    discovery:
+      type: file
+      file:
+        path: /etc/gatekeeper/api-backends.yaml   # .yaml, .yml or .json
+        debounce: 250ms
+```
+
+```yaml
+# /etc/gatekeeper/api-backends.yaml
+backends:
+  - address: 10.0.1.10:8080
+    weight: 3                  # optional, default 1
+    tags: [blue]               # optional, shown by the admin API
+    metadata: {zone: eu-1a}    # optional, shown by the admin API
+  - address: 10.0.1.11:8080
+```
+
+A file that doesn't parse, has an unknown field, a bad address or weight, or a duplicate address is refused as a whole, and the route keeps its current backends.
+
+**Consul.** The service's instances whose health checks all pass (`/v1/health/service/<name>?passing`), followed with blocking queries, so a change arrives within moments without polling. The ACL token is read from an environment variable or a file and sent as `X-Consul-Token`. It is never written in the config (a `token` field is refused), never logged, and never part of an error. A token file is read again for every query, so a rotated token is picked up.
+
+```yaml
+    discovery:
+      type: consul
+      consul:
+        address: https://consul.internal:8501
+        service: api
+        datacenter: dc1                # optional
+        tags: [v2]                     # optional: instances must carry all of them
+        token_env: CONSUL_HTTP_TOKEN   # or token_file: /run/secrets/consul-token
+        wait_time: 5m                  # how long one blocking query waits
+        tls:                           # same fields as backend_tls
+          enabled: true
+          ca_file: /etc/ssl/consul-ca.pem
+```
+
+**Kubernetes.** The ready endpoints of a Service's EndpointSlices, on the port named `port_name`. A pod leaves as soon as it's not ready or starts terminating, and its requests in flight get the route's `drain_timeout`. A watch that drops is reconnected with exponential backoff (0.5s doubling to 30s, with jitter) and the slices are listed again. Only `get`, `list` and `watch` on `endpointslices` in the Service's namespace are needed. See [`examples/kubernetes/`](examples/kubernetes/) for a Deployment, Service and least-privilege RBAC.
+
+```yaml
+    discovery:
+      type: kubernetes
+      kubernetes:
+        namespace: shop
+        service: api
+        port_name: http
+        kubeconfig: ""          # empty: the in-cluster config (the pod's service account)
+```
+
+Kubernetes support needs client-go, which is large, so it is compiled in only with the `kubernetes` build tag: `go build -tags kubernetes ./cmd/gatekeeper`, or `docker build --build-arg BUILD_TAGS=kubernetes .`. The default binary contains none of client-go. It refuses a `type: kubernetes` config at startup and says to rebuild.
+
+### How changes are applied
+
+Every result is compared with the current set. New instances are added to the pool. With `slow_start`, an instance that appears while the config is live gets a share of traffic that rises linearly from zero over that period. Instances already there when a config loads (at startup, or in a group a reload recreates) take full traffic at once. Instances that are gone are drained: they get no new requests, and the requests already on them get `drain_timeout` to finish before they're cancelled. Instances whose weight changed get the new weight in place, keeping their health state and circuit breaker. The pool's backend list is swapped in one step, so a request sees the old set or the new one, never half of each.
+
+A config reload (`SIGHUP` or `POST /admin/v1/reload`) keeps every discovery watcher whose settings didn't change, along with its instances and their health and breaker state. Only the groups whose `discovery` section changed get new watchers, and their old watchers stop once the new config is live. A reload that fails leaves the running watchers alone. Shutdown stops every watcher and waits for it.
+
+### When discovery fails
+
+| What happens | What the route serves |
+|---|---|
+| Lookup fails (NXDOMAIN, SERVFAIL, timeout, Consul or API server unreachable, unreadable file) | The last known good set. With `fallback_to_static`, the static `backends` are served alongside it. |
+| DNS keeps failing for longer than `stale_ttl` | Treated like an empty result (next row). |
+| The result is empty (no records, no passing instances, no ready endpoints, an empty file), or every address in it is refused | Refused, and the last known good set stays, unless `allow_empty: true`, which empties the route (or leaves only the static backends with `fallback_to_static`). Counted in `gatekeeper_discovery_empty_rejected_total`. |
+| Invalid file (syntax, unknown field, bad address or weight, duplicate) | The previous set. |
+| No result yet at startup (the registry is slow or down) | The static `backends`, if any. Startup (and a reload that adds a group) waits up to 5 seconds for new groups' first results, then goes ahead. |
+| Consul blocking query or Kubernetes watch drops | The current set while it reconnects. Counted in `gatekeeper_discovery_watch_reconnects_total`. |
+| More than `max_instances` instances | The first `max_instances`, in address order. |
+
+An empty result can never wipe a healthy set unless you opt in with `allow_empty: true`.
+
+### SSRF protections
+
+Discovered addresses come from outside the gateway's config. A compromised registry, a poisoned DNS answer, or a careless file could point the gateway at itself, at the host, or at a cloud metadata service. So every discovered address is checked before it's used:
+
+- It must be an IP address and port. A hostname is refused (`not_ip`): its address couldn't be checked, and it could change after the check. SRV targets are resolved to IPs by the gateway itself.
+- These ranges are refused (`blocked`) unless an `allowed_cidrs` range covers them: `0.0.0.0/8`, loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, which includes the AWS, GCP, Azure and OpenStack metadata address `169.254.169.254`, and `fe80::/10`), Alibaba Cloud's `100.100.100.200`, Azure's WireServer `168.63.129.16`, AWS's IPv6 metadata `fd00:ec2::254`, multicast, broadcast, and `::`. IPv4-mapped IPv6 addresses are checked as IPv4.
+- With `allowed_cidrs` set, any address outside those ranges is refused (`not_allowed`). Set it to your service network, and nothing else can be reached through discovery.
+
+Refused addresses are dropped, counted by reason in `gatekeeper_discovery_rejected_addresses_total`, and shown in the admin API's `rejected_addresses`.
+
+### Admin endpoints
+
+- `GET /admin/v1/discovery` lists every discovery group: a route's own (named by the route), a split variant's (`/api#variant=canary`), or a mirror's shadows (`/api#mirror`). For each: its source, last refresh and last success, last error, counters, whether the static backends are in use, and its instances with their weights, tags and metadata.
+- `POST /admin/v1/discovery/{group}/refresh` makes a group look again at once (a lookup, a file read, a new Consul query, a Kubernetes relist) and returns its status once the result is applied, waiting at most 10 seconds. `{group}` is the group's `id` from the list, or its name escaped (`%2Fapi`, `%2Fapi%23mirror`), or without the leading slash.
+
+Both are authenticated and audit-logged like every admin endpoint.
+
+### Logs, metrics, and dashboard
+
+At startup and on every reload, the gateway logs where each group looks (never a credential). Instance changes are logged as a compact diff (`+10.0.1.12:8080 -10.0.1.10:8080 ~10.0.1.11:8080(w=3)`), and failures are logged with what the route is serving meanwhile. Both are rate limited per group. Backend spans of discovered backends carry `discovery.source` (`dns`, `file`, `consul` or `kubernetes`).
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gatekeeper_discovery_refreshes_total` | `group`, `source`, `result` | Results: `success` or `failure` (an error, or an empty result refused) |
+| `gatekeeper_discovery_last_success_timestamp_seconds` | `group`, `source` | Unix time of the last successful refresh |
+| `gatekeeper_discovery_instances` | `group`, `source` | Instances in use |
+| `gatekeeper_discovery_instance_changes_total` | `group`, `source`, `change` | Instances `added` and `removed` |
+| `gatekeeper_discovery_empty_rejected_total` | `group`, `source` | Empty results refused |
+| `gatekeeper_discovery_rejected_addresses_total` | `group`, `source`, `reason` | Addresses refused: `invalid`, `not_ip`, `blocked`, `not_allowed` |
+| `gatekeeper_discovery_dns_lookup_duration_seconds` | `group`, `record_type` | DNS lookup latency (histogram) |
+| `gatekeeper_discovery_watch_reconnects_total` | `group`, `source` | Consul blocking queries and Kubernetes watches that dropped and reconnected |
+
+Discovered backends also appear in the per-backend series (`gatekeeper_backend_*`) like configured ones. The [Grafana dashboard](#grafana-dashboard) has a **Service discovery** row: instances per group, refreshes by result, time since the last success, instances added and removed, refused results and addresses, and DNS latency with watch reconnects.
+
+### Try it
+
+`docker-compose.discovery.yml` runs a `scaled-backend` service as several replicas. The `/api/scaled` route finds them through Docker's embedded DNS server, with the TTL capped at 5 seconds:
+
+```bash
+docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up --build --scale scaled-backend=3
+for i in $(seq 6); do curl -s localhost:8080/api/scaled/hi -H "X-API-Key: demo-premium-key" | jq -r .instance; done
+docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up -d --scale scaled-backend=5
+curl -s localhost:8080/metrics | grep gatekeeper_discovery_instances
+```
+
+Add `--profile consul` to also start a Consul dev agent and a `consul-backend` service whose replicas register themselves, served on `/api/consul`. A plain `docker-compose up` runs the stack without any of this.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
@@ -2963,6 +3127,8 @@ All responses are JSON. Errors always have the same shape:
 | `GET /admin/v1/introspection` | Token introspection: the endpoint, its circuit breaker, settings, and cache and call counts. See [Introspection endpoint](#introspection-endpoint) |
 | `GET /admin/v1/validation` | Routes validated against an OpenAPI spec: the spec in force, settings, and counts. See [Validation endpoint](#validation-endpoint) |
 | `GET /admin/v1/mirror/{route}/diffs` | A mirroring route's compare counts and its most recent redacted mismatches. See [Comparing responses](#comparing-responses) |
+| `GET /admin/v1/discovery` | Service discovery groups: source, last refresh and error, counters, and instances. See [Service discovery](#admin-endpoints) |
+| `POST /admin/v1/discovery/{group}/refresh` | Makes a discovery group look again now and returns its status once applied |
 
 `reload`, `cache/purge`, `ratelimits/{client}/reset`, `backends/{id}/drain`, `circuit-breakers/{id}/reset`, both ban endpoints, `POST routes/{route}/split`, and `POST` and `DELETE faults` accept `?dry_run=true`. A dry run reports what would happen and changes nothing. For `reload`, it validates the config file without applying it.
 
@@ -3364,6 +3530,14 @@ What's covered:
   - Never mirrored: WebSockets, gRPC, health and metrics paths, mirror loops, the admin listener, rejected requests (auth, access control, validation, rate limit), cache hits, open circuits, and fault aborts; no rate-limit tokens used, the cache never fed, faults never applied to the copy.
   - The shadows' own circuit breaker, `auto_disable` on the error and drop rates, compare logic (status, headers, exact and JSON bodies, `ignore_fields`, gzip, latency), redaction of records and logs, the bounded diff buffer, and the admin endpoint.
   - Tracing (a child span linked to the request's, `mirror=true`, `traceparent` on the copy), metrics and gauges, the `mirrored=` log field, traffic split variants, reloads keeping copies in flight, shutdown draining, and routes without mirroring unchanged.
+- Service discovery (`internal/discovery/...`, `internal/lb/discovery_test.go`, `internal/proxy/discovery_test.go`, `internal/gateway/discovery_test.go`, `internal/admin/discovery_test.go`, `internal/config/discovery_test.go`), with goleak checking watchers, reloads, and shutdown, and the suite under `-race`:
+  - Config defaults and validation for every type, a plain-text Consul token refused without being echoed, and static configs unchanged.
+  - DNS through a fake resolver and a real local DNS server: A, AAAA, and SRV with priorities and weights, TTLs bounded by `min_ttl` and `max_ttl`, NXDOMAIN, SERVFAIL moving to the next nameserver, truncated answers retried over TCP, and `stale_ttl` expiry.
+  - Files: YAML and JSON, invalid and partial files keeping the previous set, debounced writes read once, atomic renames, and fsnotify and polling.
+  - Consul against an `httptest` server: blocking queries by index, passing-only and tag filtering, index resets, forced refreshes, TLS, and the ACL token sent but never logged or put in an error.
+  - Kubernetes with a fake clientset: ready, not ready, and terminating endpoints, named ports, watch drops and 410 Gone reconnecting with backoff, and list errors.
+  - Diffs, atomic pool swaps under concurrent picks, the slow start ramp, drain on removal with the timeout cancelling stragglers, `max_instances`, the blocked ranges and `allowed_cidrs`, and `allow_empty`.
+  - Through the router and gateway: load balancing, active health checks, and per-backend breakers on discovered backends, `fallback_to_static`, split variants and mirror shadows, the `discovery.source` span attribute, metrics, change logs, the admin endpoints, reloads recreating only changed watchers without dropping requests in flight, and shutdown stopping every watcher.
 - A full end-to-end test (`TestGateway_EndToEnd`) that wires config → storage → limiters → the whole middleware chain → the proxy, then drives it through auth, CORS, per-tier rate limiting, and routing together, not in isolation.
 
 ## Load testing
@@ -3548,9 +3722,21 @@ BenchmarkRouter_Mirror/on-compare/POST-10    98204 ns/op   114783 B/op    327 al
 
 A route that mirrors nothing costs nothing measurable. Mirroring every request adds the snapshot of the request and the queue send to the primary path; the rest of the difference is the copies themselves competing for the same CPU in the background on a single machine. With a real network between the gateway and its backends, the primary's latency is what it was, and a slow shadow fills the queue and drops copies instead of slowing anything down.
 
+### Service discovery
+
+[`internal/proxy/discovery_test.go`](internal/proxy/discovery_test.go) sends requests through the whole router to two local backends, once from a static `backends` list and once from a file discovery group. From a local run (Apple M4):
+
+```
+go test ./internal/proxy -run '^$' -bench Router_Discovery -benchmem -benchtime=3000x
+BenchmarkRouter_Discovery/static-10       3000    71270 ns/op    52285 B/op    132 allocs/op
+BenchmarkRouter_Discovery/discovered-10   3000    67815 ns/op    52674 B/op    132 allocs/op
+```
+
+The request path is the same either way: discovery runs in the background and only swaps the pool's backend list, so a request on a discovered route does the same work and the same allocations as on a static one. The timing difference is noise.
+
 ## Architecture Decisions
 
-Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed, why gRPC is proxied transparently and how gateway errors map to gRPC statuses, where response compression runs and why the cache stores uncompressed bodies, why request mirroring is fire-and-forget and strips credentials by default — live in [`docs/adr/`](docs/adr/).
+Short records of the reasoning behind Gatekeeper's key architectural choices — why Token Bucket is the default, why Redis coordination uses Lua scripts, why storage sits behind a `Store` interface, why `FallbackStore` exists, why the admin API has its own listener, how transformations stay safe, how IP access lists are matched and who is trusted to report a client's address, how traffic splits assign clients and roll back, where injected faults take effect and how they're kept safe, why request validation uses kin-openapi and where it runs, how token introspection caches and fails closed, why gRPC is proxied transparently and how gateway errors map to gRPC statuses, where response compression runs and why the cache stores uncompressed bodies, why request mirroring is fire-and-forget and strips credentials by default, how service discovery diffs, ramps, and refuses empty results — live in [`docs/adr/`](docs/adr/).
 
 ## Configuration reference
 
@@ -3577,6 +3763,7 @@ fault_injection: { global_enabled, environment: production|staging|development|t
              # per route: validation: { enabled, openapi_file, mode: enforce|report_only, reject_status: 400|422, reject_unknown_operations, validate_content_type, validate_non_json_bodies, max_body_bytes, max_json_depth, timeout }
              # per route: compression: { enabled, algorithms: [br, gzip], min_size_bytes, level: { gzip, br }, content_types: [...], skip_when_authenticated, skip_paths: [...], decompress_requests, max_decompressed_bytes }
              # per route: mirror: { enabled, backends: [...], lb_strategy, backend_tls, sample_percent, methods: [...], allow_unsafe_methods, max_concurrent, queue_size, timeout, max_body_bytes, exclude_headers: [...], forward_credentials, host_override, variants: [...], circuit_breaker: {...}, auto_disable: { enabled, error_rate_percent, drop_rate_percent, min_requests, window, cooldown }, compare: { enabled, status, headers: [...], body: exact|json|none, ignore_fields: [...], max_body_bytes, latency_threshold, diff_buffer_size, log_mismatches } }
+             # per route (and per split variant and mirror): discovery: { type: dns|file|consul|kubernetes, dns: { name, record_type: A|AAAA|A_AAAA|SRV, port, nameservers: [...], timeout, min_ttl, max_ttl, stale_ttl }, file: { path, debounce }, consul: { address, service, datacenter, tags: [...], token_env | token_file, wait_time, tls: {...} }, kubernetes: { namespace, service, port_name, kubeconfig }, scheme, refresh_interval, fallback_to_static, slow_start, max_instances, allowed_cidrs: [...], allow_empty }
 admin:       { enabled, listen, tokens: [ { id, sha256 } ], mtls: { enabled, allowed_cns: [...] }, allowed_cidrs: [...], tls: { ...same as tls... }, auth_failures: { max_failures, window }, read_timeout, write_timeout, idle_timeout, max_body_bytes, audit_log }
 ```
 
