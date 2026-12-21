@@ -98,7 +98,7 @@ func (m *Manager) Prepare(specs []GroupSpec) (*Generation, error) {
 			continue
 		}
 		cfg := spec.Config
-		src, err := NewSource(&cfg, Env{Group: spec.Name, Logger: m.logger})
+		src, err := NewSource(&cfg, Env{Group: spec.Name, Logger: m.logger, Observer: m.obs})
 		if err != nil {
 			gen.discardLocked()
 			return nil, fmt.Errorf("discovery: group %s: %w", spec.Name, err)

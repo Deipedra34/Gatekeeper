@@ -37,6 +37,14 @@ func (d discoveryMetrics) AddressRejected(group, source, reason string) {
 	d.m.DiscoveryRejectedAddresses.WithLabelValues(group, source, reason).Inc()
 }
 
+func (d discoveryMetrics) DNSLookup(group, recordType string, took time.Duration) {
+	d.m.DiscoveryDNSLookupDuration.WithLabelValues(group, recordType).Observe(took.Seconds())
+}
+
+func (d discoveryMetrics) Reconnected(group, source string) {
+	d.m.DiscoveryReconnects.WithLabelValues(group, source).Inc()
+}
+
 func (d discoveryMetrics) Stopped(group, source string) {
 	d.m.DiscoveryInstances.DeleteLabelValues(group, source)
 	d.m.DiscoveryLastSuccess.DeleteLabelValues(group, source)

@@ -323,6 +323,13 @@ type Metrics struct {
 	DiscoveryEmptyRejected     *prometheus.CounterVec
 	DiscoveryRejectedAddresses *prometheus.CounterVec
 
+	// DiscoveryDNSLookupDuration is how long DNS discovery lookups took,
+	// by group and record type. DiscoveryReconnects counts Consul
+	// blocking queries and Kubernetes watches that dropped and were
+	// started again, by group and source.
+	DiscoveryDNSLookupDuration *prometheus.HistogramVec
+	DiscoveryReconnects        *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -954,6 +961,15 @@ func New() *Metrics {
 			Name: "gatekeeper_discovery_rejected_addresses_total",
 			Help: "Total number of discovered addresses refused by the address policy, by group, source, and reason (invalid, not_ip, blocked, not_allowed).",
 		}, []string{"group", "source", "reason"}),
+		DiscoveryDNSLookupDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "gatekeeper_discovery_dns_lookup_duration_seconds",
+			Help:    "Duration of DNS service discovery lookups, by group and record type.",
+			Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+		}, []string{"group", "record_type"}),
+		DiscoveryReconnects: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_discovery_watch_reconnects_total",
+			Help: "Total number of service discovery watches and blocking queries that dropped and were started again, by group and source.",
+		}, []string{"group", "source"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1038,6 +1054,8 @@ func New() *Metrics {
 		m.DiscoveryChanges,
 		m.DiscoveryEmptyRejected,
 		m.DiscoveryRejectedAddresses,
+		m.DiscoveryDNSLookupDuration,
+		m.DiscoveryReconnects,
 	)
 
 	return m

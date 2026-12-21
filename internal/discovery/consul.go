@@ -51,6 +51,7 @@ type consulSource struct {
 	base   *url.URL
 	client *http.Client
 	retry  time.Duration
+	env    Env
 	// token returns the ACL token to send, "" for none. It's read from
 	// the environment or a file, never kept in the config, and never
 	// logged or put in an error.
@@ -143,7 +144,7 @@ func newConsulSource(cfg *config.DiscoveryConfig, env Env) (Source, error) {
 		return nil, err
 	}
 	return &consulSource{
-		cfg: *cfg.Consul, base: base, retry: cfg.RefreshInterval.Duration, token: token,
+		cfg: *cfg.Consul, base: base, retry: cfg.RefreshInterval.Duration, token: token, env: env.WithDefaults(),
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc, MaxIdleConns: 2, IdleConnTimeout: time.Minute}},
 	}, nil
 }
@@ -295,6 +296,7 @@ func (s *consulSource) Run(ctx context.Context, refresh <-chan struct{}, emit fu
 		}
 		if r.err != nil {
 			emit(Update{Err: r.err})
+			s.env.Observer.Reconnected(s.env.Group, config.DiscoveryConsul)
 			index = 0
 			if !wait(ctx, s.retry, refresh) {
 				return

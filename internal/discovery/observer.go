@@ -23,6 +23,14 @@ type Observer interface {
 	// not_allowed.
 	AddressRejected(group, source, reason string)
 
+	// DNSLookup reports how long one DNS lookup of group's took, by
+	// record type (A, AAAA, A_AAAA, SRV), whether it succeeded or not.
+	DNSLookup(group, recordType string, took time.Duration)
+
+	// Reconnected reports that group's watch or blocking query dropped
+	// and was started again.
+	Reconnected(group, source string)
+
 	// Stopped reports that group stopped (a reload dropped or replaced
 	// it, or shutdown), so its gauges can go.
 	Stopped(group, source string)
@@ -35,4 +43,6 @@ func (nopObserver) Refreshed(string, string, bool, time.Time) {}
 func (nopObserver) Changed(string, string, int, int, int)     {}
 func (nopObserver) EmptyRejected(string, string)              {}
 func (nopObserver) AddressRejected(string, string, string)    {}
+func (nopObserver) DNSLookup(string, string, time.Duration)   {}
+func (nopObserver) Reconnected(string, string)                {}
 func (nopObserver) Stopped(string, string)                    {}

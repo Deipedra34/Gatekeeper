@@ -13,6 +13,7 @@ type dnsSource struct {
 	retry    time.Duration // refresh_interval: how soon to retry a failure
 	resolver srvResolver
 	now      func() time.Time
+	env      Env
 
 	// failingSince is when lookups started failing (zero while they
 	// succeed); answered is whether any lookup has succeeded yet.
@@ -38,6 +39,8 @@ func (s *dnsSource) lookup(ctx context.Context) ([]Instance, time.Duration, erro
 		ttl   time.Duration
 		err   error
 	)
+	start := time.Now()
+	defer func() { s.env.Observer.DNSLookup(s.env.Group, s.cfg.RecordType, time.Since(start)) }()
 	if s.cfg.RecordType == config.DNSRecordSRV {
 		insts, ttl, err = resolveSRV(ctx, s.resolver, s.cfg.Name)
 	} else {
@@ -71,12 +74,12 @@ func (s *dnsSource) result(insts []Instance, err error) Update {
 func init() { Register(config.DiscoveryDNS, newDNSSource) }
 
 // newDNSSource builds the DNS source cfg describes.
-func newDNSSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
+func newDNSSource(cfg *config.DiscoveryConfig, env Env) (Source, error) {
 	client, err := newDNSClient(cfg.DNS)
 	if err != nil {
 		return nil, err
 	}
-	return &dnsSource{cfg: *cfg.DNS, retry: cfg.RefreshInterval.Duration, resolver: client, now: time.Now}, nil
+	return &dnsSource{cfg: *cfg.DNS, retry: cfg.RefreshInterval.Duration, resolver: client, now: time.Now, env: env.WithDefaults()}, nil
 }
 
 // Run looks the name up in the background: again when the answer's

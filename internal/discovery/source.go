@@ -40,6 +40,21 @@ type Env struct {
 	Group string
 	// Logger is where the source logs. Never nil once NewSource returns.
 	Logger *log.Logger
+	// Observer is told about lookups and reconnects, for metrics. Never
+	// nil once NewSource returns.
+	Observer Observer
+}
+
+// WithDefaults returns env with a nil Logger or Observer replaced by
+// the defaults: the standard logger, and an observer that ignores all.
+func (env Env) WithDefaults() Env {
+	if env.Logger == nil {
+		env.Logger = log.Default()
+	}
+	if env.Observer == nil {
+		env.Observer = nopObserver{}
+	}
+	return env
 }
 
 // Factory builds a source for cfg, whose Type it was registered for.
@@ -88,10 +103,7 @@ func NewSource(cfg *config.DiscoveryConfig, env Env) (Source, error) {
 		}
 		return nil, fmt.Errorf("%w: %q", ErrNotCompiled, cfg.Type)
 	}
-	if env.Logger == nil {
-		env.Logger = log.Default()
-	}
-	return f(cfg, env)
+	return f(cfg, env.WithDefaults())
 }
 
 // wait waits for d, a forced refresh, or ctx's end, and reports

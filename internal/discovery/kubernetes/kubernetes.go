@@ -95,7 +95,7 @@ func New(cfg *config.DiscoveryConfig, env discovery.Env) (discovery.Source, erro
 // NewWithClient builds the source over client (tests pass a fake one).
 func NewWithClient(client k8s.Interface, cfg *config.DiscoveryConfig, env discovery.Env) discovery.Source {
 	return &source{
-		client: client, cfg: *cfg.Kubernetes, retry: cfg.RefreshInterval.Duration, env: env,
+		client: client, cfg: *cfg.Kubernetes, retry: cfg.RefreshInterval.Duration, env: env.WithDefaults(),
 		backoffBase: defaultBackoffBase, backoffMax: defaultBackoffMax,
 	}
 }
@@ -133,6 +133,7 @@ func (s *source) Run(ctx context.Context, refresh <-chan struct{}, emit func(dis
 			attempt = 0
 		}
 		s.reconnects.Add(1)
+		s.env.Observer.Reconnected(s.env.Group, config.DiscoveryKubernetes)
 		s.env.Logger.Printf("discovery: group %s: the EndpointSlice watch of %s/%s dropped; reconnecting",
 			s.env.Group, s.cfg.Namespace, s.cfg.Service)
 		if !sleep(ctx, backoff(attempt, s.backoffBase, s.backoffMax), refresh) {
