@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
@@ -172,6 +173,19 @@ func (m *Manager) Groups() []*Group {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
+}
+
+// ErrUnknownGroup is returned by Refresh for a group that isn't live.
+var ErrUnknownGroup = errors.New("discovery: no such group")
+
+// Refresh forces the live group called name to look again, and waits
+// until ctx ends for the result.
+func (m *Manager) Refresh(ctx context.Context, name string) (Status, error) {
+	g, ok := m.Group(name)
+	if !ok {
+		return Status{}, ErrUnknownGroup
+	}
+	return g.Refresh(ctx)
 }
 
 // Close stops every group (shutdown). Prepare fails afterwards.

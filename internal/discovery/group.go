@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -64,6 +65,11 @@ type Group struct {
 	subs        map[int]func(State)
 	nextSub     int
 
+	// refresh asks the source to look again now; tick is closed and
+	// replaced after every result, for Refresh to wait on.
+	refresh chan struct{}
+	tick    chan struct{}
+
 	first     chan struct{}
 	firstOnce sync.Once
 	cancel    context.CancelFunc
@@ -81,6 +87,8 @@ func newGroup(name string, cfg config.DiscoveryConfig, src Source) (*Group, erro
 		state:    State{Static: true},
 		rejected: map[string]uint64{},
 		subs:     map[int]func(State){},
+		refresh:  make(chan struct{}, 1),
+		tick:     make(chan struct{}),
 		first:    make(chan struct{}),
 		done:     make(chan struct{}),
 	}, nil
@@ -98,7 +106,7 @@ func (g *Group) start() {
 	g.cancel = cancel
 	go func() {
 		defer close(g.done)
-		g.source.Run(ctx, nil, g.handle)
+		g.source.Run(ctx, g.refresh, g.handle)
 	}()
 }
 
@@ -139,6 +147,26 @@ func (g *Group) Subscribe(fn func(State)) (current State, cancel func()) {
 		g.mu.Lock()
 		delete(g.subs, id)
 		g.mu.Unlock()
+	}
+}
+
+// Refresh asks the source to look again at once and waits, until ctx
+// ends, for the result. It returns the group's status afterwards.
+func (g *Group) Refresh(ctx context.Context) (Status, error) {
+	g.mu.Lock()
+	tick := g.tick
+	g.mu.Unlock()
+	select {
+	case g.refresh <- struct{}{}:
+	default: // a refresh is already pending
+	}
+	select {
+	case <-tick:
+		return g.Status(), nil
+	case <-g.done:
+		return g.Status(), fmt.Errorf("discovery: group %s is stopped", g.name)
+	case <-ctx.Done():
+		return g.Status(), ctx.Err()
 	}
 }
 
@@ -203,6 +231,8 @@ func (g *Group) handle(u Update) {
 			next.Static = g.cfg.FallbackToStatic || !g.succeeded
 		}
 	}
+	close(g.tick)
+	g.tick = make(chan struct{})
 	var subs []func(State)
 	if !next.equal(g.state) {
 		g.state = next
