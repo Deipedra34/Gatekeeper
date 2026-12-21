@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -236,9 +237,11 @@ func (s *fileSource) pollChanges(ctx context.Context) (<-chan struct{}, func()) 
 	changes := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	// Taken now, before Run's first read, so a change made right after
+	// that read is never mistaken for the starting state.
+	last := s.stat()
 	go func() {
 		defer close(done)
-		last := s.stat()
 		for wait(ctx, s.poll, nil) {
 			if now := s.stat(); now != last {
 				last = now
@@ -255,17 +258,32 @@ func (s *fileSource) pollChanges(ctx context.Context) (<-chan struct{}, func()) 
 	}
 }
 
-// fileStamp is what polling compares to notice a change.
+// fileStamp is what polling compares to notice a change. The size and
+// modification time alone miss a rewrite of the same size within the
+// file system's timestamp granularity (a few milliseconds on Linux), so
+// the content's hash is compared too; the file is small and polled
+// rarely.
 type fileStamp struct {
 	size    int64
 	modTime time.Time
+	sum     [sha256.Size]byte
 	missing bool
 }
 
 func (s *fileSource) stat() fileStamp {
-	fi, err := os.Stat(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		return fileStamp{missing: true}
 	}
-	return fileStamp{size: fi.Size(), modTime: fi.ModTime()}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return fileStamp{missing: true}
+	}
+	st := fileStamp{size: fi.Size(), modTime: fi.ModTime()}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxBackendsFileSize+1)); err == nil {
+		copy(st.sum[:], h.Sum(nil))
+	}
+	return st
 }
