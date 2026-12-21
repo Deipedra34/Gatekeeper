@@ -1,0 +1,33 @@
+# The least Gatekeeper's Kubernetes discovery needs: read EndpointSlices
+# (get, list, watch) in the namespace of the Services it discovers.
+# Nothing else: not Pods, not Secrets, not Services, nothing cluster-wide.
+# For Services in several namespaces, add a Role and RoleBinding in each.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gatekeeper
+  namespace: gatekeeper-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gatekeeper-endpointslice-reader
+  namespace: gatekeeper-demo
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gatekeeper-endpointslice-reader
+  namespace: gatekeeper-demo
+subjects:
+  - kind: ServiceAccount
+    name: gatekeeper
+    namespace: gatekeeper-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gatekeeper-endpointslice-reader

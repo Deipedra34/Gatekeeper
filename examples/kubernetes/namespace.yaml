@@ -1,0 +1,5 @@
+# The namespace the example runs in.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gatekeeper-demo

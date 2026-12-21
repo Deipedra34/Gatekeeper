@@ -1,0 +1,52 @@
+# The backend Gatekeeper discovers: the repository's mock backend, run as
+# three replicas behind a Service. Gatekeeper doesn't send traffic to the
+# Service's virtual IP; it reads the Service's EndpointSlices and
+# balances over the ready pods itself, with its own health checks,
+# circuit breakers and metrics per pod.
+#
+# Build and load the image first, e.g. with kind:
+#   docker build -t gatekeeper-mock-backend:dev mockbackend
+#   kind load docker-image gatekeeper-mock-backend:dev
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-backend
+  namespace: gatekeeper-demo
+  labels: {app: mock-backend}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: mock-backend}
+  template:
+    metadata:
+      labels: {app: mock-backend}
+    spec:
+      # Pods stay in the EndpointSlice as "terminating" while they shut
+      # down; Gatekeeper stops sending them new requests at once and lets
+      # those in flight finish within the route's drain_timeout.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mock-backend
+          image: gatekeeper-mock-backend:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 9000
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-backend
+  namespace: gatekeeper-demo
+spec:
+  selector: {app: mock-backend}
+  ports:
+    - name: http          # the port_name Gatekeeper's discovery selects
+      port: 80
+      targetPort: http
