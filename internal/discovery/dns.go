@@ -67,3 +67,34 @@ func (s *dnsSource) result(insts []Instance, err error) Update {
 	expired := s.answered && now.Sub(s.failingSince) > s.cfg.StaleTTL.Duration
 	return Update{Err: err, Expired: expired}
 }
+
+func init() { Register(config.DiscoveryDNS, newDNSSource) }
+
+// newDNSSource builds the DNS source cfg describes.
+func newDNSSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
+	client, err := newDNSClient(cfg.DNS)
+	if err != nil {
+		return nil, err
+	}
+	return &dnsSource{cfg: *cfg.DNS, retry: cfg.RefreshInterval.Duration, resolver: client, now: time.Now}, nil
+}
+
+// Run looks the name up in the background: again when the answer's
+// bounded TTL runs out, or refresh_interval after a failure. Requests
+// never wait on it: they use whatever the last lookup found.
+func (s *dnsSource) Run(ctx context.Context, refresh <-chan struct{}, emit func(Update)) {
+	for {
+		insts, ttl, err := s.lookup(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		emit(s.result(insts, err))
+		next := ttl
+		if err != nil {
+			next = s.retry
+		}
+		if !wait(ctx, next, refresh) {
+			return
+		}
+	}
+}
