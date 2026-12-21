@@ -60,36 +60,49 @@ func newConsulSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
 	}, nil
 }
 
-// queryURL is the health API URL for the source's service.
-func (s *consulSource) queryURL() string {
+// queryURL is the health API URL for the source's service: a blocking
+// query waiting for a change past index, or, for index 0, an immediate
+// answer.
+func (s *consulSource) queryURL(index uint64) string {
 	u := *s.base
 	u.Path = "/v1/health/service/" + url.PathEscape(s.cfg.Service)
 	q := url.Values{}
 	q.Set("passing", "1")
+	if index > 0 {
+		q.Set("index", strconv.FormatUint(index, 10))
+		q.Set("wait", strconv.FormatInt(int64(s.cfg.WaitTime.Duration/time.Second), 10)+"s")
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
-// query asks Consul for the service's passing instances.
-func (s *consulSource) query(ctx context.Context) ([]Instance, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.queryURL(), nil)
+// query asks Consul for the service's passing instances, blocking until
+// they change past index (or the wait time runs out), and returns them
+// with the index to wait on next.
+func (s *consulSource) query(ctx context.Context, index uint64) ([]Instance, uint64, error) {
+	// Consul adds up to wait/16 of jitter to the wait time.
+	timeout := s.cfg.WaitTime.Duration + s.cfg.WaitTime.Duration/16 + 10*time.Second
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.queryURL(index), nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("consul: %w", err)
+		return nil, 0, fmt.Errorf("consul: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("consul: health query for %s answered %s", s.cfg.Service, resp.Status)
+		return nil, 0, fmt.Errorf("consul: health query for %s answered %s", s.cfg.Service, resp.Status)
 	}
 	var entries []consulEntry
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxConsulResponse)).Decode(&entries); err != nil {
-		return nil, fmt.Errorf("consul: decoding the health query for %s: %w", s.cfg.Service, err)
+		return nil, 0, fmt.Errorf("consul: decoding the health query for %s: %w", s.cfg.Service, err)
 	}
-	return s.instances(entries), nil
+	next, _ := strconv.ParseUint(resp.Header.Get("X-Consul-Index"), 10, 64)
+	return s.instances(entries), next, nil
 }
 
 // instances turns health API entries into instances: those whose every
@@ -131,20 +144,64 @@ func allPassing(e consulEntry) bool {
 	return true
 }
 
-// Run asks Consul for the service's instances every refresh_interval.
+// Run follows the service with blocking queries: each waits until the
+// service's instances change (or wait_time passes), so a change arrives
+// within moments. After a failure it waits refresh_interval and starts
+// over with an immediate query. A forced refresh abandons the query in
+// flight for an immediate one.
 func (s *consulSource) Run(ctx context.Context, refresh <-chan struct{}, emit func(Update)) {
+	type result struct {
+		insts []Instance
+		index uint64
+		err   error
+	}
+	var index uint64
 	for {
-		insts, err := s.query(ctx)
+		qctx, cancel := context.WithCancel(ctx)
+		ch := make(chan result, 1)
+		go func(index uint64) {
+			insts, next, err := s.query(qctx, index)
+			ch <- result{insts, next, err}
+		}(index)
+		var r result
+		select {
+		case r = <-ch:
+		case <-refresh:
+			cancel()
+			<-ch
+			index = 0
+			continue
+		case <-ctx.Done():
+			cancel()
+			<-ch
+			return
+		}
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			emit(Update{Err: err})
-		} else {
-			emit(Update{Instances: insts})
+		if r.err != nil {
+			emit(Update{Err: r.err})
+			index = 0
+			if !wait(ctx, s.retry, refresh) {
+				return
+			}
+			continue
 		}
-		if !wait(ctx, s.retry, refresh) {
-			return
+		switch {
+		case index == 0 || r.index != index:
+			emit(Update{Instances: r.insts})
 		}
+		// An index that goes backwards (a Consul restore, a new leader)
+		// must not be waited on: start over (Consul's blocking query
+		// rules).
+		if r.index < index || r.index == 0 {
+			index = 0
+			if !wait(ctx, time.Second, refresh) {
+				return
+			}
+			continue
+		}
+		index = r.index
 	}
 }
