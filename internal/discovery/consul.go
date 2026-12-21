@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -68,6 +69,12 @@ func (s *consulSource) queryURL(index uint64) string {
 	u.Path = "/v1/health/service/" + url.PathEscape(s.cfg.Service)
 	q := url.Values{}
 	q.Set("passing", "1")
+	if s.cfg.Datacenter != "" {
+		q.Set("dc", s.cfg.Datacenter)
+	}
+	for _, t := range s.cfg.Tags {
+		q.Add("tag", t) // Consul 1.9+ takes several: all must match
+	}
 	if index > 0 {
 		q.Set("index", strconv.FormatUint(index, 10))
 		q.Set("wait", strconv.FormatInt(int64(s.cfg.WaitTime.Duration/time.Second), 10)+"s")
@@ -111,7 +118,7 @@ func (s *consulSource) query(ctx context.Context, index uint64) ([]Instance, uin
 func (s *consulSource) instances(entries []consulEntry) []Instance {
 	var out []Instance
 	for _, e := range entries {
-		if !allPassing(e) {
+		if !allPassing(e) || !hasTags(e.Service.Tags, s.cfg.Tags) {
 			continue
 		}
 		host := e.Service.Address
@@ -133,6 +140,18 @@ func (s *consulSource) instances(entries []consulEntry) []Instance {
 		})
 	}
 	return out
+}
+
+// hasTags reports whether tags includes every one of want. Older Consul
+// versions filter on the first tag parameter only, so the source checks
+// them all itself.
+func hasTags(tags, want []string) bool {
+	for _, w := range want {
+		if !slices.Contains(tags, w) {
+			return false
+		}
+	}
+	return true
 }
 
 func allPassing(e consulEntry) bool {
@@ -188,8 +207,7 @@ func (s *consulSource) Run(ctx context.Context, refresh <-chan struct{}, emit fu
 			}
 			continue
 		}
-		switch {
-		case index == 0 || r.index != index:
+		if index == 0 || r.index != index {
 			emit(Update{Instances: r.insts})
 		}
 		// An index that goes backwards (a Consul restore, a new leader)
