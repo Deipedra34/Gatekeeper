@@ -510,8 +510,13 @@ func (c *Config) validateMirrors() error {
 }
 
 func (m *RouteMirror) validate(where string, rt Route) error {
-	if m.Enabled && len(m.Backends) == 0 {
-		return fmt.Errorf("%s.backends: at least one shadow backend is required when mirroring is enabled", where)
+	if m.Discovery != nil {
+		if err := m.Discovery.validate(where+".discovery", m.BackendTLS.Enabled); err != nil {
+			return err
+		}
+	}
+	if m.Enabled && len(m.Backends) == 0 && m.Discovery == nil {
+		return fmt.Errorf("%s.backends: at least one shadow backend (or discovery) is required when mirroring is enabled", where)
 	}
 	if len(m.Backends) > maxMirrorBackends {
 		return fmt.Errorf("%s.backends: at most %d shadow backends", where, maxMirrorBackends)

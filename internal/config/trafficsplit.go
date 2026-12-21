@@ -198,7 +198,7 @@ func (r Route) VariantRoute(i int) Route {
 	v := r.TrafficSplit.Variants[i]
 	out := r
 	out.TrafficSplit = nil
-	out.Target, out.Backends = v.Target, v.Backends
+	out.Target, out.Backends, out.Discovery = v.Target, v.Backends, v.Discovery
 	if v.LBStrategy != "" {
 		out.LBStrategy = v.LBStrategy
 		out.LBHashHeader = v.LBHashHeader
@@ -233,8 +233,8 @@ func validVariantName(name string) bool {
 // backend groups. The route itself must then have no target or backends.
 func (r Route) validateSplitBackends() error {
 	ts := r.TrafficSplit
-	if r.Target != "" || len(r.Backends) > 0 {
-		return fmt.Errorf("traffic_split: a split route takes its backends from its variants; remove the route's target/backends")
+	if r.Target != "" || len(r.Backends) > 0 || r.Discovery != nil {
+		return fmt.Errorf("traffic_split: a split route takes its backends from its variants; remove the route's target/backends/discovery")
 	}
 	if len(ts.Variants) < 2 {
 		return fmt.Errorf("traffic_split.variants: at least two variants are needed")

@@ -107,6 +107,9 @@ type PassiveHealthConfig struct {
 // a one-entry list for that target. Each entry's BackendTLS is the
 // effective one (its own, else the route's).
 func (r Route) EffectiveBackends() []BackendConfig {
+	if len(r.Backends) == 0 && r.Discovery != nil {
+		return nil // discovered only, no static fallback
+	}
 	if len(r.Backends) == 0 {
 		bt := r.BackendTLS
 		return []BackendConfig{{Target: r.Target, Weight: 1, BackendTLS: &bt}}
@@ -187,10 +190,20 @@ func (r Route) validateBackends() error {
 		return r.validateSplitBackends()
 	}
 	switch {
+	case r.Discovery != nil && r.Target != "":
+		return fmt.Errorf("discovery replaces target: remove target, and list any static fallback backends under backends")
 	case r.Target != "" && len(r.Backends) > 0:
 		return fmt.Errorf("set either target or backends, not both")
-	case r.Target == "" && len(r.Backends) == 0:
-		return fmt.Errorf("target is required (or a backends list)")
+	case r.Target == "" && len(r.Backends) == 0 && r.Discovery == nil:
+		return fmt.Errorf("target is required (or a backends list, or discovery)")
+	}
+	if r.Discovery != nil {
+		if err := r.Discovery.validate("discovery", r.BackendTLS.Enabled); err != nil {
+			return err
+		}
+		if r.GRPCEnabled() && r.Discovery.EffectiveScheme(r.BackendTLS.Enabled) == "http" && !r.GRPC.BackendH2C {
+			return fmt.Errorf("discovery: discovered gRPC backends are plain http://: set grpc.backend_h2c: true, or discovery.scheme: https")
+		}
 	}
 
 	seen := map[string]bool{}

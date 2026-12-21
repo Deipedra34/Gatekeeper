@@ -1,6 +1,13 @@
 package config
 
-import "time"
+import (
+	"fmt"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"time"
+)
 
 // Service discovery types, for DiscoveryConfig.Type.
 const (
@@ -256,4 +263,204 @@ func (d *DiscoveryConfig) applyDefaults() {
 	if k := d.Kubernetes; k != nil && k.Namespace == "" {
 		k.Namespace = DefaultKubernetesNamespace
 	}
+}
+
+// Discovery limits.
+const (
+	maxDiscoveryInstances = 10000
+	maxDiscoveryInterval  = time.Hour
+	maxDNSTimeout         = 30 * time.Second
+	maxDNSTTL             = 24 * time.Hour
+	maxFileDebounce       = 10 * time.Second
+	maxConsulWaitTime     = 10 * time.Minute
+)
+
+// validate checks d, the discovery section at where of a backend group
+// whose backend_tls is tlsEnabled.
+func (d *DiscoveryConfig) validate(where string, tlsEnabled bool) error {
+	blocks := map[string]bool{
+		DiscoveryDNS: d.DNS != nil, DiscoveryFile: d.File != nil,
+		DiscoveryConsul: d.Consul != nil, DiscoveryKubernetes: d.Kubernetes != nil,
+	}
+	if _, ok := blocks[d.Type]; !ok {
+		return fmt.Errorf("%s.type must be dns, file, consul, or kubernetes, got %q", where, d.Type)
+	}
+	for typ, set := range blocks {
+		switch {
+		case typ == d.Type && !set:
+			return fmt.Errorf("%s.%s is required with type %s", where, typ, d.Type)
+		case typ != d.Type && set:
+			return fmt.Errorf("%s.%s does not apply to type %s", where, typ, d.Type)
+		}
+	}
+	switch d.Scheme {
+	case "", "http", "https":
+	default:
+		return fmt.Errorf("%s.scheme must be http or https, got %q", where, d.Scheme)
+	}
+	if tlsEnabled && d.EffectiveScheme(tlsEnabled) != "https" {
+		return fmt.Errorf("%s.scheme must be https when backend_tls is enabled", where)
+	}
+	if r := d.RefreshInterval.Duration; r < time.Second || r > maxDiscoveryInterval {
+		return fmt.Errorf("%s.refresh_interval must be between 1s and 1h", where)
+	}
+	if s := d.SlowStart.Duration; s < 0 || s > maxDiscoveryInterval {
+		return fmt.Errorf("%s.slow_start must be between 0 and 1h", where)
+	}
+	if d.MaxInstances < 1 || d.MaxInstances > maxDiscoveryInstances {
+		return fmt.Errorf("%s.max_instances must be between 1 and %d", where, maxDiscoveryInstances)
+	}
+	for i, c := range d.AllowedCIDRs {
+		if _, err := netip.ParsePrefix(c); err != nil {
+			return fmt.Errorf("%s.allowed_cidrs[%d]: %q is not a CIDR range", where, i, c)
+		}
+	}
+	switch d.Type {
+	case DiscoveryDNS:
+		return d.DNS.validate(where + ".dns")
+	case DiscoveryFile:
+		return d.File.validate(where + ".file")
+	case DiscoveryConsul:
+		return d.Consul.validate(where + ".consul")
+	default:
+		return d.Kubernetes.validate(where + ".kubernetes")
+	}
+}
+
+func (d *DNSDiscovery) validate(where string) error {
+	if !validDNSName(d.Name) {
+		return fmt.Errorf("%s.name %q is not a valid DNS name", where, d.Name)
+	}
+	switch d.RecordType {
+	case DNSRecordA, DNSRecordAAAA, DNSRecordAAndAAAA:
+		if d.Port < 1 || d.Port > 65535 {
+			return fmt.Errorf("%s.port must be between 1 and 65535 for %s records", where, d.RecordType)
+		}
+	case DNSRecordSRV:
+		if d.Port != 0 {
+			return fmt.Errorf("%s.port does not apply to SRV records, which carry their own ports", where)
+		}
+	default:
+		return fmt.Errorf("%s.record_type must be A, AAAA, A_AAAA, or SRV, got %q", where, d.RecordType)
+	}
+	for i, ns := range d.Nameservers {
+		if _, err := netip.ParseAddrPort(ns); err != nil {
+			if _, err := netip.ParseAddr(ns); err != nil {
+				return fmt.Errorf("%s.nameservers[%d]: %q must be an IP address, optionally with a port", where, i, ns)
+			}
+		}
+	}
+	switch {
+	case d.Timeout.Duration <= 0 || d.Timeout.Duration > maxDNSTimeout:
+		return fmt.Errorf("%s.timeout must be between 0 and 30s", where)
+	case d.MinTTL.Duration < time.Second:
+		return fmt.Errorf("%s.min_ttl must be at least 1s", where)
+	case d.MaxTTL.Duration < d.MinTTL.Duration || d.MaxTTL.Duration > maxDNSTTL:
+		return fmt.Errorf("%s.max_ttl must be between min_ttl and 24h", where)
+	case d.StaleTTL.Duration < 0 || d.StaleTTL.Duration > maxDNSTTL:
+		return fmt.Errorf("%s.stale_ttl must be between 0 and 24h", where)
+	}
+	return nil
+}
+
+func (f *FileDiscovery) validate(where string) error {
+	switch strings.ToLower(filepath.Ext(f.Path)) {
+	case ".yaml", ".yml", ".json":
+	default:
+		return fmt.Errorf("%s.path must name a .yaml, .yml, or .json file, got %q", where, f.Path)
+	}
+	if d := f.Debounce.Duration; d <= 0 || d > maxFileDebounce {
+		return fmt.Errorf("%s.debounce must be between 0 and 10s", where)
+	}
+	return nil
+}
+
+func (c *ConsulDiscovery) validate(where string) error {
+	u, err := url.Parse(c.Address)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%s.address must be an http:// or https:// URL with a host and no credentials", where)
+	}
+	if !validConsulName(c.Service) {
+		return fmt.Errorf("%s.service %q must be 1-128 letters, digits, '-', '_' or '.'", where, c.Service)
+	}
+	if c.Datacenter != "" && !validConsulName(c.Datacenter) {
+		return fmt.Errorf("%s.datacenter %q must be 1-128 letters, digits, '-', '_' or '.'", where, c.Datacenter)
+	}
+	for i, t := range c.Tags {
+		if t == "" || strings.ContainsAny(t, " \t\r\n") {
+			return fmt.Errorf("%s.tags[%d] must be a non-empty tag without whitespace", where, i)
+		}
+	}
+	switch {
+	case c.Token != "":
+		return fmt.Errorf("%s.token: never put the Consul ACL token in the config; name an environment variable (token_env) or a file (token_file) instead", where)
+	case c.TokenEnv != "" && c.TokenFile != "":
+		return fmt.Errorf("%s: set token_env or token_file, not both", where)
+	}
+	if w := c.WaitTime.Duration; w < time.Second || w > maxConsulWaitTime {
+		return fmt.Errorf("%s.wait_time must be between 1s and 10m", where)
+	}
+	if err := c.TLS.validate(c.Address); err != nil {
+		return fmt.Errorf("%s.tls: %w", where, err)
+	}
+	return nil
+}
+
+func (k *KubernetesDiscovery) validate(where string) error {
+	switch {
+	case !validDNSLabel(k.Service):
+		return fmt.Errorf("%s.service %q is not a valid Kubernetes Service name", where, k.Service)
+	case !validDNSLabel(k.Namespace):
+		return fmt.Errorf("%s.namespace %q is not a valid Kubernetes namespace", where, k.Namespace)
+	case k.PortName != "" && !validDNSLabel(k.PortName):
+		return fmt.Errorf("%s.port_name %q is not a valid port name", where, k.PortName)
+	}
+	return nil
+}
+
+// validDNSName reports whether name is a DNS name: dot-separated labels
+// of letters, digits, '-' and, as SRV names need, a leading '_'.
+func validDNSName(name string) bool {
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i, c := range label {
+			ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' && i == 0
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validDNSLabel reports whether s is an RFC 1123 label, as Kubernetes
+// names are: 1-63 lower-case letters, digits, and inner '-'.
+func validDNSLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validConsulName(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
