@@ -4,11 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"time"
 
+	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/config"
+)
+
+// Change and failure logs are rate limited per group: a flapping
+// registry or a failing resolver can't flood the log.
+const (
+	changeLogInterval = 10 * time.Second
+	changeLogBurst    = 5
 )
 
 // ErrEmptyRefused is a group's last error after it refused an empty
@@ -23,6 +32,20 @@ type State struct {
 	// until the first successful discovery, and, with
 	// fallback_to_static, while discovery is failing.
 	Static bool
+}
+
+// describe says what the state serves, for the log.
+func (s State) describe() string {
+	switch {
+	case len(s.Instances) > 0 && s.Static:
+		return fmt.Sprintf("%d discovered instances and the static backends", len(s.Instances))
+	case len(s.Instances) > 0:
+		return fmt.Sprintf("%d discovered instances", len(s.Instances))
+	case s.Static:
+		return "the static backends"
+	default:
+		return "no backends"
+	}
 }
 
 func (s State) equal(o State) bool {
@@ -52,6 +75,7 @@ type Group struct {
 	source Source
 	policy *AddressPolicy
 	obs    Observer
+	log    *accesscontrol.LogThrottle
 
 	mu          sync.Mutex
 	state       State
@@ -78,7 +102,7 @@ type Group struct {
 }
 
 // newGroup builds a group named name over src, not yet running.
-func newGroup(name string, cfg config.DiscoveryConfig, src Source, obs Observer) (*Group, error) {
+func newGroup(name string, cfg config.DiscoveryConfig, src Source, obs Observer, logger *log.Logger) (*Group, error) {
 	policy, err := NewAddressPolicy(cfg.AllowedCIDRs)
 	if err != nil {
 		return nil, err
@@ -88,6 +112,7 @@ func newGroup(name string, cfg config.DiscoveryConfig, src Source, obs Observer)
 	}
 	return &Group{
 		name: name, cfg: cfg, source: src, policy: policy, obs: obs,
+		log:      accesscontrol.NewLogThrottle(logger, changeLogInterval, changeLogBurst),
 		state:    State{Static: true},
 		rejected: map[string]uint64{},
 		subs:     map[int]func(State){},
@@ -237,6 +262,7 @@ func (g *Group) handle(u Update) {
 		}
 	}
 	ok := g.lastSuccess.Equal(now)
+	failure := g.lastErr
 	close(g.tick)
 	g.tick = make(chan struct{})
 	var subs []func(State)
@@ -253,6 +279,12 @@ func (g *Group) handle(u Update) {
 	g.obs.Refreshed(g.name, g.cfg.Type, ok, now)
 	if changed {
 		g.obs.Changed(g.name, g.cfg.Type, len(next.Instances), len(diff.Added), len(diff.Removed))
+		if !diff.Empty() {
+			g.log.Printf("discovery: group %s (%s): instances changed: %s (%d now)", g.name, g.cfg.Type, diff, len(next.Instances))
+		}
+	}
+	if !ok {
+		g.log.Printf("discovery: group %s (%s): %v; serving %s", g.name, g.cfg.Type, failure, next.describe())
 	}
 	for _, fn := range subs {
 		fn(next)

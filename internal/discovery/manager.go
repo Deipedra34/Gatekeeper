@@ -103,7 +103,7 @@ func (m *Manager) Prepare(specs []GroupSpec) (*Generation, error) {
 			gen.discardLocked()
 			return nil, fmt.Errorf("discovery: group %s: %w", spec.Name, err)
 		}
-		g, err := newGroup(spec.Name, cfg, src, m.obs)
+		g, err := newGroup(spec.Name, cfg, src, m.obs, m.logger)
 		if err != nil {
 			gen.discardLocked()
 			return nil, fmt.Errorf("discovery: group %s: %w", spec.Name, err)
