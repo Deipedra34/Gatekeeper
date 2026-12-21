@@ -59,7 +59,9 @@ func NewAddressPolicy(allowedCIDRs []string) (*AddressPolicy, error) {
 func (p *AddressPolicy) Check(address string) (string, string) {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
-		if _, _, ok := splitHostPort(address); ok {
+		// A hostname can't be checked against the ranges; an IP whose
+		// port doesn't parse is simply invalid.
+		if host, _, ok := splitHostPort(address); ok && !isIP(host) {
 			return "", RejectNotIP
 		}
 		return "", RejectInvalid
@@ -101,4 +103,13 @@ func splitHostPort(address string) (host, port string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+// isIP reports whether host is an IP address, IPv6 in brackets or not.
+func isIP(host string) bool {
+	if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
