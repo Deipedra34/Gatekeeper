@@ -28,6 +28,7 @@ import (
 	"gatekeeper/internal/circuitbreaker"
 	"gatekeeper/internal/compression"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/discovery"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/lb"
 	"gatekeeper/internal/metrics"
@@ -146,6 +147,15 @@ type Router struct {
 	mirrors    *mirror.Hub
 	ownMirrors bool
 	mirrorGen  *mirror.Generation
+
+	// discovery runs the routes' service discovery groups (see
+	// WithDiscovery); ownDiscovery is true when the router made it
+	// itself. discoveryGen is this router's share of it, and dynamic the
+	// pools that follow a group.
+	discovery    *discovery.Manager
+	ownDiscovery bool
+	discoveryGen *discovery.Generation
+	dynamic      []*dynamicPool
 }
 
 // Option customises a Router built by NewRouter.
@@ -231,6 +241,15 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 			m.SetMirrorSource(r.mirrors.States)
 		}
 	}
+	if r.discovery == nil {
+		r.discovery = discovery.NewManager(log.Default())
+		r.ownDiscovery = true
+	}
+	dgen, err := r.discovery.Prepare(discoverySpecs(routes))
+	if err != nil {
+		return nil, fmt.Errorf("proxy: %w", err)
+	}
+	r.discoveryGen = dgen
 	var prevSet *lb.Set
 	if r.prev != nil {
 		prevSet = r.prev.backends
@@ -240,6 +259,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 	fail := func() {
 		r.backends.Discard()
 		gen.Discard()
+		dgen.Discard()
 	}
 
 	specs := map[string]*validation.Spec{}
@@ -259,7 +279,7 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 				pool, cacheTarget = b.pool, b.cacheTarget
 			}
 		} else {
-			pool, cacheTarget, err = r.buildPool(rt, label, m)
+			pool, cacheTarget, err = r.buildPool(rt, label, label, m)
 		}
 		if err != nil {
 			fail()
@@ -318,17 +338,18 @@ func NewRouter(routes []config.Route, proxyCfg config.ProxyConfig, m *metrics.Me
 	r.specs = specs
 	r.mirrorGen = gen
 	if r.prev == nil {
-		r.backends.Activate()
-		gen.Activate()
+		r.Activate()
 	}
 	r.prev = nil
 	return r, nil
 }
 
 // buildPool builds rt's backend pool, reusing backends from the router
-// being replaced where possible.
-func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*lb.Pool, string, error) {
-	single := len(rt.Backends) == 0
+// being replaced where possible. A pool whose backends come from service
+// discovery (the discovery group called group) follows the group from
+// the moment the router is activated.
+func (r *Router) buildPool(rt config.Route, label, group string, m *metrics.Metrics) (*lb.Pool, string, error) {
+	single := len(rt.Backends) == 0 && rt.Discovery == nil
 	var backends []*lb.Backend
 	var targets []string
 	for _, bc := range rt.EffectiveBackends() {
@@ -336,33 +357,27 @@ func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*
 		if err != nil {
 			return nil, "", fmt.Errorf("proxy: invalid target %q: %w", bc.Target, err)
 		}
-		bc := bc
-		b, err := r.backends.Backend(label, target, func(prev *lb.Settings) (lb.Settings, error) {
-			tlsCfg, err := newBackendTLSConfig(label, bc.Target, *bc.BackendTLS)
-			if err != nil {
-				return lb.Settings{}, err
-			}
-			var transport http.RoundTripper = http.DefaultTransport
-			if rt.GRPCEnabled() {
-				// gRPC needs HTTP/2 end to end, whatever the TLS settings.
-				transport = newGRPCTransport(tlsCfg, rt.GRPC.BackendH2C)
-			} else if tlsCfg != nil {
-				// Only the innermost transport changes, so retries,
-				// timeouts, and the circuit breaker wrap TLS backends
-				// exactly as plain ones.
-				transport = newBackendTransport(tlsCfg)
-			}
-			cb, key := newBreaker(rt, label, single, m, prev)
-			return lb.Settings{
-				Weight: bc.Weight, Transport: transport, TLSConfig: tlsCfg,
-				Breaker: cb, BreakerKey: key, DrainTimeout: rt.EffectiveDrainTimeout(),
-			}, nil
-		})
+		b, err := r.backends.Backend(label, target, backendSettings(rt, label, single, m, bc.Target, bc.Weight, *bc.BackendTLS))
 		if err != nil {
 			return nil, "", err
 		}
 		backends = append(backends, b)
 		targets = append(targets, target.String())
+	}
+	var dp *dynamicPool
+	if rt.Discovery != nil {
+		g, ok := r.discoveryGen.Group(group)
+		if !ok {
+			return nil, "", fmt.Errorf("proxy: route %s: no discovery group %s", label, group)
+		}
+		scheme := rt.Discovery.EffectiveScheme(rt.BackendTLS.Enabled)
+		dp = newDynamicPool(g, r.backends, label, scheme, rt.Discovery.SlowStart, backends,
+			func(weight int) func(prev *lb.Settings) (lb.Settings, error) {
+				return backendSettings(rt, label, false, m, scheme+"://", weight, rt.BackendTLS)
+			})
+		backends = dp.initial()
+		// The cache key names the group, not its instances, which change.
+		targets = []string{"discovery:" + group}
 	}
 
 	hc := rt.HealthCheck
@@ -378,7 +393,37 @@ func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*
 		HealthCheck:    hc,
 	}, backends, m, log.Default())
 	r.backends.AddPool(pool)
+	if dp != nil {
+		dp.pool = pool
+		r.dynamic = append(r.dynamic, dp)
+	}
 	return pool, strings.Join(targets, ","), nil
+}
+
+// backendSettings returns the function that builds the settings of one
+// of rt's backends, at target with weight and backend TLS bt.
+func backendSettings(rt config.Route, label string, single bool, m *metrics.Metrics, target string, weight int, bt config.BackendTLSConfig) func(prev *lb.Settings) (lb.Settings, error) {
+	return func(prev *lb.Settings) (lb.Settings, error) {
+		tlsCfg, err := newBackendTLSConfig(label, target, bt)
+		if err != nil {
+			return lb.Settings{}, err
+		}
+		var transport http.RoundTripper = http.DefaultTransport
+		if rt.GRPCEnabled() {
+			// gRPC needs HTTP/2 end to end, whatever the TLS settings.
+			transport = newGRPCTransport(tlsCfg, rt.GRPC.BackendH2C)
+		} else if tlsCfg != nil {
+			// Only the innermost transport changes, so retries,
+			// timeouts, and the circuit breaker wrap TLS backends
+			// exactly as plain ones.
+			transport = newBackendTransport(tlsCfg)
+		}
+		cb, key := newBreaker(rt, label, single, m, prev)
+		return lb.Settings{
+			Weight: weight, Transport: transport, TLSConfig: tlsCfg,
+			Breaker: cb, BreakerKey: key, DrainTimeout: rt.EffectiveDrainTimeout(),
+		}, nil
+	}
 }
 
 // Activate puts a router built WithPrevious into service: settings
@@ -387,6 +432,10 @@ func (r *Router) buildPool(rt config.Route, label string, m *metrics.Metrics) (*
 func (r *Router) Activate() {
 	r.backends.Activate()
 	r.mirrorGen.Activate()
+	r.discoveryGen.Activate()
+	for _, dp := range r.dynamic {
+		dp.start()
+	}
 }
 
 // Discard abandons a router built WithPrevious that never went live
@@ -394,6 +443,7 @@ func (r *Router) Activate() {
 func (r *Router) Discard() {
 	r.backends.Discard()
 	r.mirrorGen.Discard()
+	r.discoveryGen.Discard()
 }
 
 // Retire takes the router out of service in favour of next: its health
@@ -401,6 +451,9 @@ func (r *Router) Discard() {
 // new requests, and in-flight ones get the route's drain_timeout to
 // finish before being cancelled.
 func (r *Router) Retire(next *Router) {
+	for _, dp := range r.dynamic {
+		dp.stop()
+	}
 	var nextSet *lb.Set
 	if next != nil {
 		nextSet = next.backends
@@ -412,6 +465,12 @@ func (r *Router) Retire(next *Router) {
 // (shutdown). A router without WithMirrorHub also stops its mirrored
 // requests at once; with one, the hub's owner shuts them down.
 func (r *Router) Close() {
+	for _, dp := range r.dynamic {
+		dp.stop()
+	}
+	if r.ownDiscovery {
+		r.discovery.Close()
+	}
 	r.backends.Close()
 	if r.ownMirrors {
 		r.mirrors.Close()

@@ -52,7 +52,7 @@ func (r *Router) buildVariants(rt config.Route, label string, proxyCfg config.Pr
 	}
 	variants := make([]variant, len(rt.TrafficSplit.Variants))
 	for i, vc := range rt.TrafficSplit.Variants {
-		pool, cacheTarget, err := r.buildPool(rt.VariantRoute(i), label, m)
+		pool, cacheTarget, err := r.buildPool(rt.VariantRoute(i), label, label+variantGroupSuffix+vc.Name, m)
 		if err != nil {
 			return nil, nil, err
 		}

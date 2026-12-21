@@ -142,6 +142,14 @@ func (b *Backend) commit() {
 	}
 }
 
+// SetWeight changes the backend's weight at once (service discovery
+// reporting a new weight for an instance).
+func (b *Backend) SetWeight(w int) {
+	s := *b.settings.Load()
+	s.Weight = max(w, 1)
+	b.settings.Store(&s)
+}
+
 // discardStaged drops staged settings (a reload that failed).
 func (b *Backend) discardStaged() { b.staged.Store(nil) }
 
