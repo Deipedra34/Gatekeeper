@@ -102,6 +102,8 @@ type fileSource struct {
 	path     string
 	debounce time.Duration
 	poll     time.Duration
+	// forcePoll skips fsnotify (tests).
+	forcePoll bool
 }
 
 func init() { Register(config.DiscoveryFile, newFileSource) }
@@ -183,13 +185,16 @@ func (s *fileSource) Run(ctx context.Context, refresh <-chan struct{}, emit func
 // rather than the file, so a file replaced by renaming another over it
 // (the usual atomic write) stays watched.
 func (s *fileSource) watch(ctx context.Context) (<-chan struct{}, func()) {
+	if s.forcePoll {
+		return s.pollChanges(ctx)
+	}
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
-		return nil, func() {}
+		return s.pollChanges(ctx)
 	}
 	if err := w.Add(filepath.Dir(s.path)); err != nil {
 		_ = w.Close()
-		return nil, func() {}
+		return s.pollChanges(ctx)
 	}
 	changes := make(chan struct{}, 1)
 	done := make(chan struct{})
@@ -222,4 +227,45 @@ func (s *fileSource) watch(ctx context.Context) (<-chan struct{}, func()) {
 		_ = w.Close()
 		<-done
 	}
+}
+
+// pollChanges is watch without fsnotify (no inotify instances left, a
+// file system that doesn't report changes): it checks the file's size
+// and modification time every refresh_interval.
+func (s *fileSource) pollChanges(ctx context.Context) (<-chan struct{}, func()) {
+	changes := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		last := s.stat()
+		for wait(ctx, s.poll, nil) {
+			if now := s.stat(); now != last {
+				last = now
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	return changes, func() {
+		cancel()
+		<-done
+	}
+}
+
+// fileStamp is what polling compares to notice a change.
+type fileStamp struct {
+	size    int64
+	modTime time.Time
+	missing bool
+}
+
+func (s *fileSource) stat() fileStamp {
+	fi, err := os.Stat(s.path)
+	if err != nil {
+		return fileStamp{missing: true}
+	}
+	return fileStamp{size: fi.Size(), modTime: fi.ModTime()}
 }
