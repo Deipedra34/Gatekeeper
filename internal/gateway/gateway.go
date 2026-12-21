@@ -20,6 +20,7 @@ import (
 	"gatekeeper/internal/accesscontrol"
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/discovery"
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/introspection"
 	"gatekeeper/internal/lb"
@@ -75,6 +76,12 @@ type Gateway struct {
 	// reload, so a reload never drops a mirrored request in flight, and
 	// shutdown drains them all.
 	mirrors *mirror.Hub
+
+	// discovery runs the service discovery groups routes take backends
+	// from. It outlives reloads: a reload that leaves a group's settings
+	// alone keeps its watcher and instances, and only the groups that
+	// changed are recreated.
+	discovery *discovery.Manager
 
 	// faults holds the fault injection rules. It outlives reloads, so a
 	// rule's max_duration counts from when it came into force, not from
@@ -163,6 +170,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 
 		introspectionStats: introspection.NewStats(),
 		mirrors:            mirror.NewHub(logger),
+		discovery:          discovery.NewManager(logger),
 	}
 	g.splits = split.NewRegistry(split.WithEvents(g.onSplitEvent))
 	g.faults = fault.NewRegistry(fault.WithEvents(g.onFaultEvent))
@@ -184,6 +192,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 	b, err := g.build(cfg, tp, nil)
 	if err != nil {
 		_ = tp.Shutdown(context.Background())
+		g.discovery.Close()
 		return nil, err
 	}
 	g.install(cfg, b, tp)
@@ -213,6 +222,7 @@ func (g *Gateway) Close() {
 		r.Close()
 	}
 	g.mirrors.Close()
+	g.discovery.Close()
 	g.faults.Close()
 	if in := g.introspector.Load(); in != nil {
 		in.in.Close()
@@ -290,6 +300,9 @@ func (g *Gateway) ShutdownGRPC(ctx context.Context) error {
 	drain := g.Config().Server.HTTP2.WithDefaults(g.Config().Server).DrainTimeout.Duration
 	return g.grpcHub.Shutdown(ctx, drain)
 }
+
+// Discovery returns the service discovery groups' manager.
+func (g *Gateway) Discovery() *discovery.Manager { return g.discovery }
 
 // ShutdownMirrors stops the mirroring routes taking new mirrored
 // requests, and lets those queued and in flight finish until ctx is
@@ -405,7 +418,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		proxy.WithSplitRegistry(g.splits), proxy.WithAPIKeyHeader(cfg.Auth.Header),
 		proxy.WithFaultRegistry(g.faults), proxy.WithMetricsPath(cfg.Metrics.Path),
 		proxy.WithValidationLog(g.validationLog), proxy.WithValidationStats(g.validationStats),
-		proxy.WithMirrorHub(g.mirrors),
+		proxy.WithMirrorHub(g.mirrors), proxy.WithDiscovery(g.discovery),
 	}
 	if prev != nil {
 		opts = append(opts, proxy.WithPrevious(prev))
