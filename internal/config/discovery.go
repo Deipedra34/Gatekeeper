@@ -1,5 +1,7 @@
 package config
 
+import "time"
+
 // Service discovery types, for DiscoveryConfig.Type.
 const (
 	DiscoveryDNS        = "dns"
@@ -162,4 +164,96 @@ type KubernetesDiscovery struct {
 	// Kubeconfig is a kubeconfig file to use. Empty uses the in-cluster
 	// config (the pod's service account).
 	Kubeconfig string `yaml:"kubeconfig,omitempty"`
+}
+
+// Discovery defaults.
+const (
+	DefaultDiscoveryRefreshInterval = 30 * time.Second
+	DefaultDiscoveryMaxInstances    = 100
+	DefaultDNSTimeout               = 2 * time.Second
+	DefaultDNSMinTTL                = 5 * time.Second
+	DefaultDNSMaxTTL                = 5 * time.Minute
+	DefaultDNSStaleTTL              = 5 * time.Minute
+	DefaultFileDebounce             = 250 * time.Millisecond
+	DefaultConsulAddress            = "http://127.0.0.1:8500"
+	DefaultConsulWaitTime           = 5 * time.Minute
+	DefaultKubernetesNamespace      = "default"
+)
+
+// DiscoveryEnabled reports whether the route's own backend group uses
+// service discovery.
+func (r Route) DiscoveryEnabled() bool { return r.Discovery != nil }
+
+// EffectiveScheme returns the scheme of discovered backends: Scheme, or
+// https when tlsEnabled (the group's backend_tls), else http.
+func (d *DiscoveryConfig) EffectiveScheme(tlsEnabled bool) string {
+	switch {
+	case d.Scheme != "":
+		return d.Scheme
+	case tlsEnabled:
+		return "https"
+	default:
+		return "http"
+	}
+}
+
+// applyDiscoveryDefaults fills in every discovery section's defaults: the
+// routes', their variants', and their mirrors'.
+func (c *Config) applyDiscoveryDefaults() {
+	for i := range c.Routes {
+		r := &c.Routes[i]
+		r.Discovery.applyDefaults()
+		if r.TrafficSplit != nil {
+			for j := range r.TrafficSplit.Variants {
+				r.TrafficSplit.Variants[j].Discovery.applyDefaults()
+			}
+		}
+		if r.Mirror != nil {
+			r.Mirror.Discovery.applyDefaults()
+		}
+	}
+}
+
+// applyDefaults fills d's unset fields; a nil d is left alone.
+func (d *DiscoveryConfig) applyDefaults() {
+	if d == nil {
+		return
+	}
+	if d.RefreshInterval.Duration == 0 {
+		d.RefreshInterval.Duration = DefaultDiscoveryRefreshInterval
+	}
+	if d.MaxInstances == 0 {
+		d.MaxInstances = DefaultDiscoveryMaxInstances
+	}
+	if dns := d.DNS; dns != nil {
+		if dns.RecordType == "" {
+			dns.RecordType = DNSRecordA
+		}
+		if dns.Timeout.Duration == 0 {
+			dns.Timeout.Duration = DefaultDNSTimeout
+		}
+		if dns.MinTTL.Duration == 0 {
+			dns.MinTTL.Duration = DefaultDNSMinTTL
+		}
+		if dns.MaxTTL.Duration == 0 {
+			dns.MaxTTL.Duration = DefaultDNSMaxTTL
+		}
+		if dns.StaleTTL.Duration == 0 {
+			dns.StaleTTL.Duration = DefaultDNSStaleTTL
+		}
+	}
+	if f := d.File; f != nil && f.Debounce.Duration == 0 {
+		f.Debounce.Duration = DefaultFileDebounce
+	}
+	if cs := d.Consul; cs != nil {
+		if cs.Address == "" {
+			cs.Address = DefaultConsulAddress
+		}
+		if cs.WaitTime.Duration == 0 {
+			cs.WaitTime.Duration = DefaultConsulWaitTime
+		}
+	}
+	if k := d.Kubernetes; k != nil && k.Namespace == "" {
+		k.Namespace = DefaultKubernetesNamespace
+	}
 }

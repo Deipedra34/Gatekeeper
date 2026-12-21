@@ -552,6 +552,7 @@ func (c *Config) applyDefaults() {
 	c.applyGRPCDefaults()
 	c.applyCompressionDefaults()
 	c.applyMirrorDefaults()
+	c.applyDiscoveryDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
