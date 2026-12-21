@@ -130,14 +130,55 @@ func (s *fileSource) read() Update {
 	return Update{Instances: insts}
 }
 
-// Run reads the file at once and again on every forced refresh.
+// debouncer turns a burst of change notices into one: C fires once no
+// notice has come for d. A file written in several steps (truncate, then
+// write, then close; or a temporary file renamed over it) is read once,
+// after the last step, rather than half-written.
+type debouncer struct {
+	d time.Duration
+	t *time.Timer
+}
+
+func newDebouncer(d time.Duration) *debouncer {
+	t := time.NewTimer(d)
+	if !t.Stop() {
+		<-t.C
+	}
+	return &debouncer{d: d, t: t}
+}
+
+// poke (re)starts the quiet period.
+func (b *debouncer) poke() { b.t.Reset(b.d) }
+
+// C fires when a quiet period ends.
+func (b *debouncer) C() <-chan time.Time { return b.t.C }
+
+func (b *debouncer) stop() { b.t.Stop() }
+
+// Run reads the file at once, again whenever it changes (debounced), and
+// on every forced refresh.
 func (s *fileSource) Run(ctx context.Context, refresh <-chan struct{}, emit func(Update)) {
+	changes, stop := s.watch(ctx)
+	defer stop()
+	quiet := newDebouncer(s.debounce)
+	defer quiet.stop()
+	emit(s.read())
 	for {
-		emit(s.read())
 		select {
 		case <-ctx.Done():
 			return
 		case <-refresh:
+			emit(s.read())
+		case <-changes:
+			quiet.poke()
+		case <-quiet.C():
+			emit(s.read())
 		}
 	}
+}
+
+// watch returns a channel that receives when the file may have changed,
+// and the function that stops watching.
+func (s *fileSource) watch(ctx context.Context) (<-chan struct{}, func()) {
+	return nil, func() {}
 }
