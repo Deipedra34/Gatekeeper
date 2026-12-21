@@ -14,6 +14,15 @@ type Observer interface {
 	// now, and how many were added and removed.
 	Changed(group, source string, instances, added, removed int)
 
+	// EmptyRejected reports that group refused an empty result
+	// (allow_empty is off) and kept its instances.
+	EmptyRejected(group, source string)
+
+	// AddressRejected reports an address group's source reported that
+	// the address policy refused, and why: invalid, not_ip, blocked, or
+	// not_allowed.
+	AddressRejected(group, source, reason string)
+
 	// Stopped reports that group stopped (a reload dropped or replaced
 	// it, or shutdown), so its gauges can go.
 	Stopped(group, source string)
@@ -24,4 +33,6 @@ type nopObserver struct{}
 
 func (nopObserver) Refreshed(string, string, bool, time.Time) {}
 func (nopObserver) Changed(string, string, int, int, int)     {}
+func (nopObserver) EmptyRejected(string, string)              {}
+func (nopObserver) AddressRejected(string, string, string)    {}
 func (nopObserver) Stopped(string, string)                    {}

@@ -315,6 +315,14 @@ type Metrics struct {
 	DiscoveryInstances *prometheus.GaugeVec
 	DiscoveryChanges   *prometheus.CounterVec
 
+	// DiscoveryEmptyRejected counts empty results a backend group refused
+	// (allow_empty is off), keeping its instances, by group and source.
+	// DiscoveryRejectedAddresses counts discovered addresses the address
+	// policy refused, by group, source, and reason (invalid, not_ip,
+	// blocked, not_allowed).
+	DiscoveryEmptyRejected     *prometheus.CounterVec
+	DiscoveryRejectedAddresses *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -938,6 +946,14 @@ func New() *Metrics {
 			Name: "gatekeeper_discovery_instance_changes_total",
 			Help: "Total number of discovered instances added to and removed from backend groups, by group, source, and change (added, removed).",
 		}, []string{"group", "source", "change"}),
+		DiscoveryEmptyRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_discovery_empty_rejected_total",
+			Help: "Total number of empty service discovery results refused (allow_empty is false), keeping the group's instances, by group and source.",
+		}, []string{"group", "source"}),
+		DiscoveryRejectedAddresses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_discovery_rejected_addresses_total",
+			Help: "Total number of discovered addresses refused by the address policy, by group, source, and reason (invalid, not_ip, blocked, not_allowed).",
+		}, []string{"group", "source", "reason"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1020,6 +1036,8 @@ func New() *Metrics {
 		m.DiscoveryLastSuccess,
 		m.DiscoveryInstances,
 		m.DiscoveryChanges,
+		m.DiscoveryEmptyRejected,
+		m.DiscoveryRejectedAddresses,
 	)
 
 	return m

@@ -229,6 +229,7 @@ func (g *Group) handle(u Update) {
 			}
 		default:
 			g.empty++
+			g.obs.EmptyRejected(g.name, g.cfg.Type)
 			if u.Err == nil {
 				g.lastErr = ErrEmptyRefused
 			}
@@ -267,6 +268,7 @@ func (g *Group) filterLocked(in []Instance) []Instance {
 		addr, reason := g.policy.Check(inst.Address)
 		if reason != "" {
 			g.rejected[reason]++
+			g.obs.AddressRejected(g.name, g.cfg.Type, reason)
 			continue
 		}
 		inst.Address = addr

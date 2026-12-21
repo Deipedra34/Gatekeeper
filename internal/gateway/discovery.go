@@ -29,6 +29,14 @@ func (d discoveryMetrics) Changed(group, source string, instances, added, remove
 	d.m.DiscoveryChanges.WithLabelValues(group, source, "removed").Add(float64(removed))
 }
 
+func (d discoveryMetrics) EmptyRejected(group, source string) {
+	d.m.DiscoveryEmptyRejected.WithLabelValues(group, source).Inc()
+}
+
+func (d discoveryMetrics) AddressRejected(group, source, reason string) {
+	d.m.DiscoveryRejectedAddresses.WithLabelValues(group, source, reason).Inc()
+}
+
 func (d discoveryMetrics) Stopped(group, source string) {
 	d.m.DiscoveryInstances.DeleteLabelValues(group, source)
 	d.m.DiscoveryLastSuccess.DeleteLabelValues(group, source)
