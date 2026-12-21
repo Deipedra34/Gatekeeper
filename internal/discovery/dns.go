@@ -1,0 +1,44 @@
+package discovery
+
+import (
+	"context"
+	"time"
+
+	"gatekeeper/internal/config"
+)
+
+// dnsSource discovers a group's instances in DNS.
+type dnsSource struct {
+	cfg      config.DNSDiscovery
+	retry    time.Duration // refresh_interval: how soon to retry a failure
+	resolver srvResolver
+}
+
+// boundTTL is how long an answer with the given TTL is used before it's
+// looked up again: the TTL, raised to minTTL and capped at maxTTL, so a
+// zero TTL doesn't turn into a lookup storm and a day-long one doesn't
+// hide changes for a day.
+func boundTTL(ttl, minTTL, maxTTL time.Duration) time.Duration {
+	return min(max(ttl, minTTL), maxTTL)
+}
+
+// lookup resolves the source's name once, returning the instances and
+// how long to use them (the bounded TTL).
+func (s *dnsSource) lookup(ctx context.Context) ([]Instance, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout.Duration*time.Duration(max(len(s.cfg.Nameservers), 1))*2)
+	defer cancel()
+	var (
+		insts []Instance
+		ttl   time.Duration
+		err   error
+	)
+	if s.cfg.RecordType == config.DNSRecordSRV {
+		insts, ttl, err = resolveSRV(ctx, s.resolver, s.cfg.Name)
+	} else {
+		insts, ttl, err = resolveIPs(ctx, s.resolver, s.cfg.Name, s.cfg.RecordType, s.cfg.Port)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return insts, boundTTL(ttl, s.cfg.MinTTL.Duration, s.cfg.MaxTTL.Duration), nil
+}
