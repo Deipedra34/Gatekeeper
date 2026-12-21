@@ -16,8 +16,10 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -39,6 +41,32 @@ type source struct {
 	cfg    config.KubernetesDiscovery
 	retry  time.Duration
 	env    discovery.Env
+
+	// reconnects counts watches that dropped and were started again.
+	reconnects atomic.Int64
+	// backoffBase and backoffMax bound the wait before reconnecting.
+	backoffBase, backoffMax time.Duration
+}
+
+// Default reconnect backoff: doubling from half a second to 30s.
+const (
+	defaultBackoffBase = 500 * time.Millisecond
+	defaultBackoffMax  = 30 * time.Second
+	// stableWatch is how long a watch must last for the next drop to
+	// count as a first one again.
+	stableWatch = time.Minute
+)
+
+// backoff returns the wait before reconnect attempt n (0-based): base,
+// doubling each time up to max, with up to 20% jitter so many gateways
+// don't reconnect in step.
+func backoff(n int, base, maxWait time.Duration) time.Duration {
+	d := base
+	for i := 0; i < n && d < maxWait; i++ {
+		d *= 2
+	}
+	d = min(d, maxWait)
+	return d - time.Duration(rand.Int64N(int64(d)/5+1))
 }
 
 // New builds the Kubernetes source cfg describes, connecting with the
@@ -66,7 +94,10 @@ func New(cfg *config.DiscoveryConfig, env discovery.Env) (discovery.Source, erro
 
 // NewWithClient builds the source over client (tests pass a fake one).
 func NewWithClient(client k8s.Interface, cfg *config.DiscoveryConfig, env discovery.Env) discovery.Source {
-	return &source{client: client, cfg: *cfg.Kubernetes, retry: cfg.RefreshInterval.Duration, env: env}
+	return &source{
+		client: client, cfg: *cfg.Kubernetes, retry: cfg.RefreshInterval.Duration, env: env,
+		backoffBase: defaultBackoffBase, backoffMax: defaultBackoffMax,
+	}
 }
 
 // selector picks the Service's EndpointSlices.
@@ -75,9 +106,11 @@ func (s *source) selector() string {
 }
 
 // Run lists the Service's EndpointSlices, then watches them, passing the
-// group the endpoints after every change. When the watch ends it lists
-// again and watches from there.
+// group the endpoints after every change. When the watch drops (the API
+// server restarts, a timeout, 410 Gone) it waits a backoff, lists again,
+// and watches from there; the group keeps its backends meanwhile.
 func (s *source) Run(ctx context.Context, refresh <-chan struct{}, emit func(discovery.Update)) {
+	attempt := 0
 	for ctx.Err() == nil {
 		slices, rv, err := s.list(ctx)
 		if err != nil {
@@ -91,7 +124,21 @@ func (s *source) Run(ctx context.Context, refresh <-chan struct{}, emit func(dis
 			continue
 		}
 		emit(discovery.Update{Instances: s.instances(slices)})
-		s.watch(ctx, refresh, slices, rv, emit)
+		started := time.Now()
+		if s.watch(ctx, refresh, slices, rv, emit) || ctx.Err() != nil {
+			attempt = 0
+			continue // a forced refresh: list again at once
+		}
+		if time.Since(started) > stableWatch {
+			attempt = 0
+		}
+		s.reconnects.Add(1)
+		s.env.Logger.Printf("discovery: group %s: the EndpointSlice watch of %s/%s dropped; reconnecting",
+			s.env.Group, s.cfg.Namespace, s.cfg.Service)
+		if !sleep(ctx, backoff(attempt, s.backoffBase, s.backoffMax), refresh) {
+			return
+		}
+		attempt++
 	}
 }
 
@@ -110,24 +157,25 @@ func (s *source) list(ctx context.Context) (map[string]*discoveryv1.EndpointSlic
 }
 
 // watch follows changes to slices from resource version rv until the
-// watch ends, ctx ends, or a refresh asks for a fresh list.
-func (s *source) watch(ctx context.Context, refresh <-chan struct{}, slices map[string]*discoveryv1.EndpointSlice, rv string, emit func(discovery.Update)) {
+// watch ends, ctx ends, or a refresh asks for a fresh list. It reports
+// whether a refresh ended it.
+func (s *source) watch(ctx context.Context, refresh <-chan struct{}, slices map[string]*discoveryv1.EndpointSlice, rv string, emit func(discovery.Update)) bool {
 	w, err := s.client.DiscoveryV1().EndpointSlices(s.cfg.Namespace).Watch(ctx, metav1.ListOptions{
 		LabelSelector: s.selector(), ResourceVersion: rv, AllowWatchBookmarks: true,
 	})
 	if err != nil {
-		return
+		return false
 	}
 	defer w.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-refresh:
-			return
+			return true
 		case ev, ok := <-w.ResultChan():
 			if !ok {
-				return
+				return false
 			}
 			switch ev.Type {
 			case watch.Added, watch.Modified:
@@ -141,7 +189,7 @@ func (s *source) watch(ctx context.Context, refresh <-chan struct{}, slices map[
 			case watch.Bookmark:
 				continue
 			default: // watch.Error, e.g. 410 Gone: list again
-				return
+				return false
 			}
 			emit(discovery.Update{Instances: s.instances(slices)})
 		}
