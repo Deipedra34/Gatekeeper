@@ -21,14 +21,16 @@ func WithDiscovery(m *discovery.Manager) Option {
 	return func(r *Router) { r.discovery = m }
 }
 
-// backendAttrs returns the span attributes naming b: the backend, and
-// the discovery source it came from when service discovery reported it.
-func backendAttrs(b *lb.Backend) []attribute.KeyValue {
-	attrs := []attribute.KeyValue{tracing.AttrBackend.String(b.Label())}
+// backendAttrs returns the span attributes naming b — the backend, and
+// the discovery source it came from when service discovery reported it —
+// followed by more, in a single allocation whatever the source.
+func backendAttrs(b *lb.Backend, more ...attribute.KeyValue) []attribute.KeyValue {
+	attrs := make([]attribute.KeyValue, 0, 2+len(more))
+	attrs = append(attrs, tracing.AttrBackend.String(b.Label()))
 	if src := b.Settings().Source; src != "" {
 		attrs = append(attrs, tracing.AttrDiscoverySource.String(src))
 	}
-	return attrs
+	return append(attrs, more...)
 }
 
 // Group name suffixes: a route's own group is named by its label.

@@ -1265,7 +1265,7 @@ func (b *cancelOnCloseBody) Close() error {
 // checkBreaker asks b's circuit breaker whether attempt may proceed,
 // recording the decision in a circuit_breaker.check span.
 func (t *retryTransport) checkBreaker(ctx context.Context, attempt int, b *lb.Backend) bool {
-	_, span := tracing.Start(ctx, tracing.SpanCircuitBreaker, trace.WithAttributes(append(backendAttrs(b),
+	_, span := tracing.Start(ctx, tracing.SpanCircuitBreaker, trace.WithAttributes(backendAttrs(b,
 		tracing.AttrHTTPRoute.String(t.route),
 		tracing.AttrAttempt.Int(attempt),
 	)...))
@@ -1290,7 +1290,7 @@ func (t *retryTransport) attemptAttributes(req *http.Request, attempt int, b *lb
 		}
 	}
 	portNum, _ := strconv.Atoi(port)
-	return append(backendAttrs(b),
+	return backendAttrs(b,
 		tracing.AttrHTTPRoute.String(t.route),
 		tracing.AttrHTTPMethod.String(tracing.Method(req.Method)),
 		tracing.AttrURLScheme.String(req.URL.Scheme),
