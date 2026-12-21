@@ -5,9 +5,12 @@ import (
 	"net/url"
 	"sync"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/discovery"
 	"gatekeeper/internal/lb"
+	"gatekeeper/internal/tracing"
 )
 
 // WithDiscovery runs the router's discovery groups in m instead of a
@@ -16,6 +19,16 @@ import (
 // keeps it running, with its instances.
 func WithDiscovery(m *discovery.Manager) Option {
 	return func(r *Router) { r.discovery = m }
+}
+
+// backendAttrs returns the span attributes naming b: the backend, and
+// the discovery source it came from when service discovery reported it.
+func backendAttrs(b *lb.Backend) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{tracing.AttrBackend.String(b.Label())}
+	if src := b.Settings().Source; src != "" {
+		attrs = append(attrs, tracing.AttrDiscoverySource.String(src))
+	}
+	return attrs
 }
 
 // Group name suffixes: a route's own group is named by its label.
@@ -125,7 +138,12 @@ func (dp *dynamicPool) backendsLocked(st discovery.State) []*lb.Backend {
 		if b == nil || b.Draining() {
 			target := &url.URL{Scheme: dp.scheme, Host: inst.Address}
 			var err error
-			b, err = dp.set.Discovered(dp.route, target, dp.ramp.Duration, dp.build(target, inst.Weight))
+			build := dp.build(target, inst.Weight)
+			b, err = dp.set.Discovered(dp.route, target, dp.ramp.Duration, func(prev *lb.Settings) (lb.Settings, error) {
+				s, err := build(prev)
+				s.Source = dp.group.Config().Type
+				return s, err
+			})
 			if err != nil {
 				log.Printf("discovery: route %s: can't add backend %s: %v", dp.route, target, err)
 				continue

@@ -40,6 +40,9 @@ type Settings struct {
 	BreakerKey string
 	// DrainTimeout bounds draining when a reload removes the backend.
 	DrainTimeout time.Duration
+	// Source is the kind of service discovery that reported the backend
+	// (dns, file, consul, kubernetes); empty for a configured backend.
+	Source string
 }
 
 // Backend is one upstream server of a route.

@@ -99,8 +99,11 @@ const (
 	AttrBreakerAllowed = attribute.Key("gatekeeper.circuit_breaker.allowed")
 
 	AttrBackend = attribute.Key("gatekeeper.backend")
-	AttrAttempt = attribute.Key("gatekeeper.backend.attempt")
-	AttrRetry   = attribute.Key("gatekeeper.backend.retry")
+	// AttrDiscoverySource is the kind of service discovery a backend came
+	// from (dns, file, consul, kubernetes); absent for configured ones.
+	AttrDiscoverySource = attribute.Key("discovery.source")
+	AttrAttempt         = attribute.Key("gatekeeper.backend.attempt")
+	AttrRetry           = attribute.Key("gatekeeper.backend.retry")
 
 	// AttrTransformPath is the path forwarded to the backend after a
 	// route's strip_prefix or rewrite changed it. Never the query.

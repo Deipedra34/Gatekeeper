@@ -511,7 +511,7 @@ func (r *Router) runMirror(ctx context.Context, label string, mr *mirrorRoute, s
 	}
 	var out mirrorOutcome
 	out.backend = b.Label()
-	span.SetAttributes(tracing.AttrBackend.String(out.backend))
+	span.SetAttributes(backendAttrs(b)...)
 	// Deferred, so even a panic reports the attempt — as a failure — to
 	// the breaker, freeing its Half-Open trial slot, to the auto_disable
 	// guard, and on the span. The panic then goes on to the pool, which

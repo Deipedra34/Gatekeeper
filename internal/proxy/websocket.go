@@ -137,7 +137,7 @@ func (r *Router) serveWebSocket(w http.ResponseWriter, req *http.Request, rt *ro
 		reject(websocket.RejectNoHealthy, http.StatusServiceUnavailable, "no healthy backend available")
 		return
 	}
-	hsSpan.SetAttributes(tracing.AttrBackend.String(b.Label()))
+	hsSpan.SetAttributes(backendAttrs(b)...)
 	release := b.Acquire()
 	defer release()
 
@@ -199,7 +199,7 @@ func (r *Router) serveWebSocket(w http.ResponseWriter, req *http.Request, rt *ro
 	endHandshake()
 
 	_, connSpan := tracing.Start(req.Context(), tracing.SpanWebSocketConnection,
-		trace.WithAttributes(tracing.AttrHTTPRoute.String(rt.label), tracing.AttrBackend.String(b.Label())))
+		trace.WithAttributes(append(backendAttrs(b), tracing.AttrHTTPRoute.String(rt.label))...))
 	// b's context ends if a reload removes the backend and its drain
 	// timeout runs out; the tunnel then closes with 1001.
 	reason := r.hub.Serve(b.Context(), slot,

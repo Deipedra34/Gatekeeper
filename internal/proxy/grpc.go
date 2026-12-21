@@ -324,9 +324,8 @@ func (c *grpcCall) roundTrip(b *lb.Backend, body io.Reader) (*http.Response, err
 	c.attempt++
 	ctx, span := tracing.Start(c.ctx, tracing.SpanBackendAttempt,
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(append(c.rpcAttributes(),
+		trace.WithAttributes(append(append(c.rpcAttributes(), backendAttrs(b)...),
 			tracing.AttrHTTPRoute.String(c.rt.label),
-			tracing.AttrBackend.String(b.Label()),
 			tracing.AttrAttempt.Int(c.attempt),
 			tracing.AttrRetry.Bool(c.attempt > 1))...))
 	c.attemptSpan = span
