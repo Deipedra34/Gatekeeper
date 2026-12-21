@@ -90,8 +90,9 @@ type Group struct {
 	subs        map[int]func(State)
 	nextSub     int
 
-	// refresh asks the source to look again now; tick is closed and
-	// replaced after every result, for Refresh to wait on.
+	// refresh asks the source to look again now; tick is replaced at
+	// every result and closed once the result is handled, for Refresh to
+	// wait on.
 	refresh chan struct{}
 	tick    chan struct{}
 
@@ -263,7 +264,10 @@ func (g *Group) handle(u Update) {
 	}
 	ok := g.lastSuccess.Equal(now)
 	failure := g.lastErr
-	close(g.tick)
+	// The result counts as handled (for Refresh) only once metrics and
+	// subscribers have it, so a forced refresh returns with the pools
+	// already serving its outcome.
+	tick := g.tick
 	g.tick = make(chan struct{})
 	var subs []func(State)
 	var diff Diff
@@ -289,6 +293,7 @@ func (g *Group) handle(u Update) {
 	for _, fn := range subs {
 		fn(next)
 	}
+	close(tick)
 	g.firstOnce.Do(func() { close(g.first) })
 }
 
