@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,7 +92,44 @@ func consulToken(cfg config.ConsulDiscovery) (func() (string, error), error) {
 
 func init() { Register(config.DiscoveryConsul, newConsulSource) }
 
-func newConsulSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
+// consulTLS builds the TLS config for the connection to Consul from its
+// tls settings: a CA bundle, a client certificate for mutual TLS, the
+// expected server name; nil when TLS is off.
+func consulTLS(bt config.BackendTLSConfig, env Env) (*tls.Config, error) {
+	if !bt.Enabled {
+		return nil, nil
+	}
+	tc := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         bt.ServerName,
+		InsecureSkipVerify: bt.InsecureSkipVerify, //nolint:gosec // opt-in, warned about below
+	}
+	if bt.CAFile != "" {
+		pemBytes, err := os.ReadFile(bt.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("consul: tls.ca_file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("consul: tls.ca_file %s contains no valid PEM certificates", bt.CAFile)
+		}
+		tc.RootCAs = pool
+	}
+	if bt.ClientCertFile != "" {
+		cert, err := tls.LoadX509KeyPair(bt.ClientCertFile, bt.ClientKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("consul: tls client certificate %s / key %s: %w", bt.ClientCertFile, bt.ClientKeyFile, err)
+		}
+		tc.Certificates = []tls.Certificate{cert}
+	}
+	if bt.InsecureSkipVerify {
+		env.Logger.Printf("discovery: WARNING: group %s: consul.tls.insecure_skip_verify is enabled: Consul's certificate is NOT verified, "+
+			"so whoever can intercept the connection can feed the gateway backends", env.Group)
+	}
+	return tc, nil
+}
+
+func newConsulSource(cfg *config.DiscoveryConfig, env Env) (Source, error) {
 	base, err := url.Parse(cfg.Consul.Address)
 	if err != nil {
 		return nil, fmt.Errorf("consul: address: %w", err)
@@ -99,9 +138,13 @@ func newConsulSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
 	if err != nil {
 		return nil, err
 	}
+	tc, err := consulTLS(cfg.Consul.TLS, env)
+	if err != nil {
+		return nil, err
+	}
 	return &consulSource{
 		cfg: *cfg.Consul, base: base, retry: cfg.RefreshInterval.Duration, token: token,
-		client: &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute}},
+		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc, MaxIdleConns: 2, IdleConnTimeout: time.Minute}},
 	}, nil
 }
 
