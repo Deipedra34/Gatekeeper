@@ -1,0 +1,37 @@
+# Optional service discovery demo for the docker-compose stack: a
+# scaled-backend service run as several replicas, and Gatekeeper running
+# configs/config.docker.discovery.yaml, whose /api/scaled route finds the
+# replicas through Docker's embedded DNS server. Scale the service up or
+# down and the route follows within seconds: new replicas ramp up over
+# slow_start, removed ones drain.
+#
+# Layered on top of docker-compose.yml; a plain `docker-compose up` still
+# runs the stack without it.
+#
+# Usage:
+#   docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up --build --scale scaled-backend=3
+#
+#   for i in $(seq 6); do
+#     curl -s localhost:8080/api/scaled/hi -H "X-API-Key: demo-premium-key" | jq -r .instance
+#   done
+#   docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up -d --scale scaled-backend=5
+#   curl -s localhost:8080/metrics | grep gatekeeper_discovery_instances
+#
+# See README.md's "Service discovery" section for the full demo.
+
+services:
+  # Every replica answers with its own container hostname as "instance",
+  # so the spread over replicas is visible in the responses.
+  scaled-backend:
+    build:
+      context: ./mockbackend
+    restart: unless-stopped
+    expose:
+      - "9000"
+
+  gatekeeper:
+    depends_on:
+      scaled-backend:
+        condition: service_started
+    volumes:
+      - ./configs/config.docker.discovery.yaml:/app/configs/config.yaml:ro

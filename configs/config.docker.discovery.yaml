@@ -1,0 +1,191 @@
+# Gatekeeper configuration for the service discovery demo (see
+# docker-compose.discovery.yml). It's configs/config.docker.yaml plus an
+# /api/scaled route whose backends come from DNS: every replica of the
+# scaled-backend service, as Docker's embedded DNS server reports them.
+# See README.md's "Service discovery" section.
+#
+# --- based on config.docker.yaml ---
+
+server:
+  listen_addr: ":8080"
+  read_timeout: 10s
+  write_timeout: 10s
+  idle_timeout: 60s
+  # gRPC clients (grpcurl -plaintext) speak HTTP/2 without TLS: h2c. Fine
+  # for a local demo; behind real clients, serve TLS instead (ALPN then
+  # negotiates HTTP/2) and leave this off.
+  http2:
+    allow_h2c: true
+
+storage:
+  backend: redis
+  redis:
+    addr: "redis:6379"
+    password: ""
+    db: 0
+    dial_timeout: 2s
+
+rate_limit:
+  algorithm: token_bucket
+  scope: api_key
+  header_name: "X-Client-ID"
+
+  tiers:
+    default:
+      requests_per_second: 2
+      burst: 5
+    free:
+      requests_per_second: 5
+      burst: 10
+    premium:
+      requests_per_second: 50
+      burst: 100
+
+  clients:
+    "demo-free-key": free
+    "demo-premium-key": premium
+
+auth:
+  enabled: true
+  header: "X-API-Key"
+  api_keys:
+    - "demo-free-key"
+    - "demo-premium-key"
+  # Opaque bearer tokens for /api/secure, checked with the mock backend's
+  # RFC 7662 introspection endpoint. Plain http is fine on the compose
+  # network for a demo, and only for a demo: allow_insecure_http logs a
+  # warning at every load. The client secret comes from the environment
+  # (docker-compose.yml), never from this file.
+  introspection:
+    endpoint: "http://mock-backend:9000/oauth/introspect"
+    allow_insecure_http: true
+    client_id: "gatekeeper"
+    client_secret_env: "GATEKEEPER_INTROSPECTION_SECRET"
+    required_scopes: ["demo:read"]
+    tier_claim: "tier"
+    forward_claims:
+      sub: "X-Auth-Subject"
+      scope: "X-Auth-Scope"
+    cache_ttl: 30s
+    negative_cache_ttl: 5s
+
+cors:
+  enabled: true
+  allowed_origins: ["*"]
+  allowed_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+  allowed_headers: ["Content-Type", "Authorization", "X-API-Key"]
+  allow_credentials: false
+  max_age: 300
+
+# Everything proxies to the mock-backend service, reachable by its
+# compose service name on the port it listens on (see mockbackend/).
+routes:
+  # Backends found through Docker's embedded DNS server (127.0.0.11),
+  # which answers the compose service name with one A record per
+  # replica. Scale the service and watch the route follow:
+  #   docker-compose -f docker-compose.yml -f docker-compose.discovery.yml up -d --scale scaled-backend=5
+  - path_prefix: "/api/scaled"
+    cache: {enabled: false}
+    lb_strategy: round_robin
+    drain_timeout: 10s
+    discovery:
+      type: dns
+      dns:
+        name: scaled-backend
+        record_type: A
+        port: 9000
+        nameservers: ["127.0.0.11:53"]
+        timeout: 1s
+        # Docker's DNS answers with a TTL of 600s; cap it so scaling shows
+        # up within seconds.
+        min_ttl: 2s
+        max_ttl: 5s
+        stale_ttl: 1m
+      refresh_interval: 5s
+      slow_start: 10s
+      max_instances: 20
+      # Discovered addresses must be in one of these ranges: the private
+      # ranges Docker assigns compose networks from. Loopback, link-local
+      # and cloud metadata addresses are refused regardless.
+      allowed_cidrs: ["172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"]
+    health_check:
+      enabled: true
+      path: /health
+      interval: 2s
+      timeout: 1s
+      healthy_threshold: 1
+      unhealthy_threshold: 2
+  # WebSocket echo endpoint on the mock backend (/ws/echo). Try it with
+  # `websocat -H "X-API-Key: demo-free-key" ws://localhost:8080/ws/echo`.
+  - path_prefix: "/ws"
+    target: "http://mock-backend:9000"
+    ws_idle_timeout: 5m
+    ws_max_connections: 1000
+    ws_max_connections_per_client: 10
+  - path_prefix: "/api/users"
+    target: "http://mock-backend:9000"
+    # Every GET is also sent, fire-and-forget, to the shadow backend (a
+    # second copy of the mock backend standing in for a new version), and
+    # its answers are compared with the primary's. Mismatches show up in
+    # /metrics and, on the admin API, at /admin/v1/mirror/api%2Fusers/diffs.
+    # See README.md, "Request mirroring".
+    mirror:
+      enabled: true
+      backends: [{target: "http://shadow-backend:9000"}]
+      sample_percent: 100
+      timeout: 2s
+      compare:
+        enabled: true
+        body: json
+        ignore_fields: [timestamp, request_id]
+  # Needs a bearer token the mock backend issued, with the demo:read
+  # scope (see README.md, "OAuth2 token introspection"):
+  #   TOKEN=$(curl -s -X POST localhost:8080/_oauth/tokens -H "X-API-Key: demo-free-key" -d '{"sub":"alice","scope":"demo:read"}' | jq -r .access_token)
+  #   curl -i localhost:8080/api/secure/profile -H "Authorization: Bearer $TOKEN"
+  - path_prefix: "/api/secure"
+    target: "http://mock-backend:9000"
+    auth_mode: introspection
+    cache: {enabled: false}
+  # Requests are checked against examples/openapi/orders.yaml (mounted
+  # by docker-compose.yml) before they're forwarded; invalid ones get a
+  # 400 with a JSON body saying which fields failed. Try:
+  #   curl -i "http://localhost:8080/api/orders?limit=500" -H "X-API-Key: demo-free-key"
+  - path_prefix: "/api/orders"
+    target: "http://mock-backend:9000"
+    validation:
+      enabled: true
+      openapi_file: "examples/openapi/orders.yaml"
+      mode: enforce
+  # gRPC: echo.v1.Echo on the example gRPC echo backend (examples/grpc-echo),
+  # with its health service and server reflection, so grpcurl can list and
+  # describe it. Calls are authenticated with the x-api-key metadata and
+  # rate limited like any request: one token per call. See README.md, "gRPC".
+  #   grpcurl -plaintext -H "x-api-key: demo-free-key" localhost:8080 list
+  #   grpcurl -plaintext -H "x-api-key: demo-free-key" -d '"one two three"' localhost:8080 echo.v1.Echo/Split
+  - target: "http://grpc-echo:50051"
+    grpc:
+      enabled: true
+      backend_h2c: true              # the backend serves plaintext HTTP/2
+      match:
+        - service: "echo.v1.Echo"
+        - service: "grpc.health.v1.Health"
+        - prefix: "/grpc.reflection."
+      allow_reflection: true
+      stream_idle_timeout: 2m
+      max_concurrent_streams_per_client: 20
+      methods:
+        - method: "/echo.v1.Echo/Say"
+          timeout: 2s
+          retry_on_unavailable: true
+        - method: "/echo.v1.Echo/Chat"
+          stream_message_rate: {messages_per_second: 20, burst: 40}
+    health_check:
+      enabled: true
+      type: grpc
+      grpc_service: "echo.v1.Echo"
+  - path_prefix: "/"
+    target: "http://mock-backend:9000"
+
+metrics:
+  enabled: true
+  path: "/metrics"
