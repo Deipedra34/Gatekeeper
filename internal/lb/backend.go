@@ -64,6 +64,10 @@ type Backend struct {
 	ejectedUntil    atomic.Int64 // unix nanos; 0 = not ejected
 
 	draining atomic.Bool
+	// slowFrom and slowUntil (unix nanos) bound the backend's slow start
+	// ramp; slowUntil is 0 when it isn't ramping.
+	slowFrom  atomic.Int64
+	slowUntil atomic.Int64
 	// disabled is set by an operator (the admin API) to keep the backend
 	// out of rotation regardless of its health.
 	disabled atomic.Bool
@@ -163,6 +167,36 @@ func (b *Backend) Healthy() bool {
 	until := b.ejectedUntil.Load()
 	return until == 0 || time.Now().UnixNano() >= until
 }
+
+// SlowStart ramps the backend's share of traffic up from nothing to its
+// full share over d, starting now, so a newly added instance isn't hit
+// with its full share while its caches and connection pools are cold.
+func (b *Backend) SlowStart(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	b.slowFrom.Store(now)
+	b.slowUntil.Store(now + int64(d))
+}
+
+// rampFactor is the share of its full traffic the backend takes at now:
+// rising linearly from 0 to 1 over its slow start, 1 outside of one.
+func (b *Backend) rampFactor(now int64) float64 {
+	until := b.slowUntil.Load()
+	if until == 0 {
+		return 1
+	}
+	if now >= until {
+		b.slowUntil.CompareAndSwap(until, 0)
+		return 1
+	}
+	from := b.slowFrom.Load()
+	return float64(now-from) / float64(until-from)
+}
+
+// Ramping reports whether the backend is in its slow start.
+func (b *Backend) Ramping() bool { return b.rampFactor(time.Now().UnixNano()) < 1 }
 
 // Draining reports whether a reload removed the backend.
 func (b *Backend) Draining() bool { return b.draining.Load() }

@@ -155,7 +155,40 @@ func (p *Pool) Pick(r *http.Request, avoid, exclude func(*Backend) bool) (*Backe
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
+	candidates = ramp(candidates)
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
 	return p.choose(st, candidates, r), nil
+}
+
+// ramp holds back backends in slow start: each stays a candidate with a
+// probability rising from 0 to 1 over its ramp, so its share of the
+// traffic grows gradually whatever the strategy. When that would leave
+// no candidate, they all stay.
+func ramp(c []*Backend) []*Backend {
+	now := time.Now().UnixNano()
+	var out []*Backend
+	for i, b := range c {
+		f := b.rampFactor(now)
+		if f >= 1 || rand.Float64() < f {
+			if out != nil {
+				out = append(out, b)
+			}
+			continue
+		}
+		if out == nil {
+			out = append(make([]*Backend, 0, len(c)), c[:i]...)
+		}
+	}
+	switch {
+	case out == nil:
+		return c // nobody held back: the common case, no allocation
+	case len(out) == 0:
+		return c
+	default:
+		return out
+	}
 }
 
 func (p *Pool) choose(st *poolState, c []*Backend, r *http.Request) *Backend {
