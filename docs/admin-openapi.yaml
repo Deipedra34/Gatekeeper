@@ -448,6 +448,68 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "429": { $ref: "#/components/responses/TooManyAuthFailures" }
 
+  /admin/v1/discovery:
+    get:
+      tags: [read]
+      summary: Service discovery groups and the instances they serve
+      description: |
+        Every backend group that takes its backends from service
+        discovery: a route's own backends (named by the route's label), a
+        traffic split variant's ("<label>#variant=<name>"), or a mirror's
+        shadow backends ("<label>#mirror"). For each: its source (dns,
+        file, consul, kubernetes), when it last refreshed and last
+        succeeded, the last error, its counters, whether the static
+        backends are in use, and its instances. Errors never carry a
+        Consul ACL token.
+      operationId: listDiscovery
+      responses:
+        "200":
+          description: The discovery groups, sorted by name
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscoveryList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyAuthFailures" }
+
+  /admin/v1/discovery/{group}/refresh:
+    post:
+      tags: [actions]
+      summary: Make a discovery group look again now
+      description: |
+        Wakes the group's source at once (a DNS lookup, a file read, a
+        new Consul query, a Kubernetes relist) and waits up to 10 seconds
+        for the result. The usual safety rules apply to it: an empty
+        result is refused unless allow_empty is set, and a failure keeps
+        the last known good instances. "completed" is false when the
+        result didn't come in time; the refresh still happens.
+      operationId: refreshDiscovery
+      parameters:
+        - name: group
+          in: path
+          required: true
+          description: |
+            The group's id from /admin/v1/discovery, its name escaped
+            (%2Fapi, %2Fapi%23mirror), or its name without the leading
+            slash.
+          schema: { type: string }
+          example: "%2Fapi"
+      responses:
+        "200":
+          description: The group's status after the refresh
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscoveryRefreshResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: A reload stopped the group while it was refreshing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyAuthFailures" }
+
   /admin/v1/routes/{route}/split:
     get:
       tags: [read]
@@ -1042,6 +1104,49 @@ components:
             reason: { type: string }
             auto: { type: boolean }
             at: { type: string, format: date-time }
+
+    DiscoveryList:
+      type: object
+      properties:
+        groups:
+          type: array
+          items: { $ref: "#/components/schemas/DiscoveryGroup" }
+
+    DiscoveryGroup:
+      type: object
+      properties:
+        group: { type: string, example: "/api#mirror" }
+        id: { type: string, description: "First 12 hex digits of the SHA-256 of the group's name" }
+        source: { type: string, enum: [dns, file, consul, kubernetes] }
+        last_refresh: { type: string, format: date-time, nullable: true }
+        last_success: { type: string, format: date-time, nullable: true }
+        last_error: { type: string, description: "The last refresh's error; empty once one succeeds" }
+        refreshes: { type: integer }
+        failures: { type: integer }
+        empty_rejected: { type: integer, description: "Empty results refused because allow_empty is false" }
+        rejected_addresses:
+          type: object
+          description: "Addresses the address policy refused, by reason (invalid, not_ip, blocked, not_allowed)"
+          additionalProperties: { type: integer }
+        serving_static: { type: boolean, description: "Whether the group's static backends are in use" }
+        instance_count: { type: integer }
+        instances:
+          type: array
+          items:
+            type: object
+            properties:
+              address: { type: string, example: "10.0.3.7:8080" }
+              weight: { type: integer }
+              priority: { type: integer }
+              tags: { type: array, items: { type: string } }
+              metadata: { type: object, additionalProperties: { type: string } }
+
+    DiscoveryRefreshResult:
+      type: object
+      properties:
+        action: { type: string, example: discovery.refresh }
+        completed: { type: boolean, description: "Whether the result came in within 10 seconds" }
+        group: { $ref: "#/components/schemas/DiscoveryGroup" }
 
     MirrorDiffs:
       type: object
