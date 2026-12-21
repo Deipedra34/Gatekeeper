@@ -57,6 +57,7 @@ type VariantConfig struct {
 
 	Target             string              `yaml:"target,omitempty"`
 	Backends           []BackendConfig     `yaml:"backends,omitempty"`
+	Discovery          *DiscoveryConfig    `yaml:"discovery,omitempty"`
 	LBStrategy         string              `yaml:"lb_strategy,omitempty"`
 	LBHashHeader       string              `yaml:"lb_hash_header,omitempty"`
 	HealthCheck        HealthCheckConfig   `yaml:"health_check"`

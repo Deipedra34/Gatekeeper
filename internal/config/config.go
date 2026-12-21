@@ -248,6 +248,11 @@ type Route struct {
 	// behaves exactly as it did before load balancing existed.
 	Backends []BackendConfig `yaml:"backends"`
 
+	// Discovery, if set, takes the route's backends from a service
+	// registry. Backends then lists static backends kept as a fallback
+	// (see DiscoveryConfig.FallbackToStatic), and Target must be empty.
+	Discovery *DiscoveryConfig `yaml:"discovery,omitempty"`
+
 	// LBStrategy picks a backend per request: round_robin (the default),
 	// least_connections, weighted_round_robin, random, ip_hash, or
 	// consistent_hash.

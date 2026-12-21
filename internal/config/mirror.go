@@ -84,6 +84,10 @@ type RouteMirror struct {
 	// backend_tls of their own. At least one is required when enabled.
 	Backends []BackendConfig `yaml:"backends"`
 
+	// Discovery, if set, takes the shadow backends from a service
+	// registry, with Backends as static fallback.
+	Discovery *DiscoveryConfig `yaml:"discovery,omitempty"`
+
 	// LBStrategy spreads mirrored requests over Backends: round_robin
 	// (the default), least_connections, weighted_round_robin, random, or
 	// ip_hash.
