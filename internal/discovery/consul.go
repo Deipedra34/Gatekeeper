@@ -3,13 +3,16 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"gatekeeper/internal/config"
@@ -46,6 +49,43 @@ type consulSource struct {
 	base   *url.URL
 	client *http.Client
 	retry  time.Duration
+	// token returns the ACL token to send, "" for none. It's read from
+	// the environment or a file, never kept in the config, and never
+	// logged or put in an error.
+	token func() (string, error)
+}
+
+// consulToken returns how cfg's ACL token is read: from the environment
+// variable token_env (checked now: it must be set), from token_file
+// (read again for every query, so a rotated token is picked up), or not
+// at all.
+func consulToken(cfg config.ConsulDiscovery) (func() (string, error), error) {
+	switch {
+	case cfg.TokenEnv != "":
+		tok := strings.TrimSpace(os.Getenv(cfg.TokenEnv))
+		if tok == "" {
+			return nil, fmt.Errorf("consul: environment variable %s named by token_env is empty or unset", cfg.TokenEnv)
+		}
+		return func() (string, error) { return tok, nil }, nil
+	case cfg.TokenFile != "":
+		read := func() (string, error) {
+			data, err := os.ReadFile(cfg.TokenFile)
+			if err != nil {
+				return "", fmt.Errorf("consul: reading token_file %s: %w", cfg.TokenFile, errors.Unwrap(err))
+			}
+			tok := strings.TrimSpace(string(data))
+			if tok == "" {
+				return "", fmt.Errorf("consul: token_file %s is empty", cfg.TokenFile)
+			}
+			return tok, nil
+		}
+		if _, err := read(); err != nil {
+			return nil, err
+		}
+		return read, nil
+	default:
+		return func() (string, error) { return "", nil }, nil
+	}
 }
 
 func init() { Register(config.DiscoveryConsul, newConsulSource) }
@@ -55,8 +95,12 @@ func newConsulSource(cfg *config.DiscoveryConfig, _ Env) (Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("consul: address: %w", err)
 	}
+	token, err := consulToken(*cfg.Consul)
+	if err != nil {
+		return nil, err
+	}
 	return &consulSource{
-		cfg: *cfg.Consul, base: base, retry: cfg.RefreshInterval.Duration,
+		cfg: *cfg.Consul, base: base, retry: cfg.RefreshInterval.Duration, token: token,
 		client: &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute}},
 	}, nil
 }
@@ -94,6 +138,13 @@ func (s *consulSource) query(ctx context.Context, index uint64) ([]Instance, uin
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.queryURL(index), nil)
 	if err != nil {
 		return nil, 0, err
+	}
+	tok, err := s.token()
+	if err != nil {
+		return nil, 0, err
+	}
+	if tok != "" {
+		req.Header.Set("X-Consul-Token", tok)
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
