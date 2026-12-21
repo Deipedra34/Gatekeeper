@@ -148,8 +148,8 @@ func (s *source) watch(ctx context.Context, refresh <-chan struct{}, slices map[
 	}
 }
 
-// instances returns an instance per endpoint address of slices, on the
-// configured port.
+// instances returns an instance per address of each ready endpoint of
+// slices, on the configured port.
 func (s *source) instances(slices map[string]*discoveryv1.EndpointSlice) []discovery.Instance {
 	var out []discovery.Instance
 	for _, slice := range slices {
@@ -161,6 +161,9 @@ func (s *source) instances(slices map[string]*discoveryv1.EndpointSlice) []disco
 			continue
 		}
 		for _, ep := range slice.Endpoints {
+			if !ready(ep) {
+				continue
+			}
 			meta := map[string]string{"endpointslice": slice.Name}
 			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
 				meta["pod"] = ep.TargetRef.Name
@@ -176,6 +179,19 @@ func (s *source) instances(slices map[string]*discoveryv1.EndpointSlice) []disco
 		}
 	}
 	return out
+}
+
+// ready reports whether ep should get traffic: it's ready, and not
+// terminating. An endpoint whose pod is shutting down leaves the group at
+// once, and the load balancer drains it: requests in flight finish, new
+// ones go elsewhere. A missing ready condition means ready, as the
+// EndpointSlice API defines it.
+func ready(ep discoveryv1.Endpoint) bool {
+	c := ep.Conditions
+	if c.Terminating != nil && *c.Terminating {
+		return false
+	}
+	return c.Ready == nil || *c.Ready
 }
 
 // port returns the slice's port named port_name, or its only port when
