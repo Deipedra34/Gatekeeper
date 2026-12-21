@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"gopkg.in/yaml.v3"
 
 	"gatekeeper/internal/config"
@@ -178,7 +179,47 @@ func (s *fileSource) Run(ctx context.Context, refresh <-chan struct{}, emit func
 }
 
 // watch returns a channel that receives when the file may have changed,
-// and the function that stops watching.
+// and the function that stops watching. It watches the file's directory
+// rather than the file, so a file replaced by renaming another over it
+// (the usual atomic write) stays watched.
 func (s *fileSource) watch(ctx context.Context) (<-chan struct{}, func()) {
-	return nil, func() {}
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, func() {}
+	}
+	if err := w.Add(filepath.Dir(s.path)); err != nil {
+		_ = w.Close()
+		return nil, func() {}
+	}
+	changes := make(chan struct{}, 1)
+	done := make(chan struct{})
+	target := filepath.Clean(s.path)
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-w.Events:
+				if !ok {
+					return
+				}
+				if filepath.Clean(ev.Name) != target {
+					continue
+				}
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
+			case _, ok := <-w.Errors:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+	return changes, func() {
+		_ = w.Close()
+		<-done
+	}
 }
