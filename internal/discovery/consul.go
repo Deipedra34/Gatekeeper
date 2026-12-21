@@ -269,6 +269,9 @@ func (s *consulSource) Run(ctx context.Context, refresh <-chan struct{}, emit fu
 		index uint64
 		err   error
 	}
+	// A stopped source (a reload replaced it, or shutdown) leaves no
+	// idle connection to Consul behind.
+	defer s.client.CloseIdleConnections()
 	var index uint64
 	for {
 		qctx, cancel := context.WithCancel(ctx)
