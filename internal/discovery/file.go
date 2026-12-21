@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +36,15 @@ type backendsFile struct {
 
 // parseBackendsFile reads the backends listed in data, YAML or JSON as
 // path's extension says.
+//
+// The whole file is refused, and the group keeps its current backends,
+// if anything in it is wrong: an empty file (most likely caught
+// mid-write), a syntax error, an unknown field, an address that isn't
+// host:port, a weight out of range, or an address listed twice.
 func parseBackendsFile(path string, data []byte) ([]Instance, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("file %s is empty", path)
+	}
 	var f backendsFile
 	if strings.EqualFold(filepath.Ext(path), ".json") {
 		dec := json.NewDecoder(bytes.NewReader(data))
@@ -50,10 +60,40 @@ func parseBackendsFile(path string, data []byte) ([]Instance, error) {
 		}
 	}
 	out := make([]Instance, 0, len(f.Backends))
-	for _, e := range f.Backends {
+	seen := map[string]bool{}
+	for i, e := range f.Backends {
+		if err := e.validate(); err != nil {
+			return nil, fmt.Errorf("file %s: backends[%d]: %w", path, i, err)
+		}
+		if seen[e.Address] {
+			return nil, fmt.Errorf("file %s: backends[%d]: address %q is listed twice", path, i, e.Address)
+		}
+		seen[e.Address] = true
 		out = append(out, Instance{Address: e.Address, Weight: e.Weight, Tags: e.Tags, Metadata: e.Metadata})
 	}
 	return out, nil
+}
+
+// maxFileWeight bounds a file entry's weight.
+const maxFileWeight = 10000
+
+func (e fileEntry) validate() error {
+	host, port, err := net.SplitHostPort(e.Address)
+	if err != nil || host == "" {
+		return fmt.Errorf("address %q must be ip:port", e.Address)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("address %q: port must be 1-65535", e.Address)
+	}
+	if e.Weight < 0 || e.Weight > maxFileWeight {
+		return fmt.Errorf("weight must be between 0 and %d", maxFileWeight)
+	}
+	for _, t := range e.Tags {
+		if t == "" {
+			return fmt.Errorf("tags must not be empty")
+		}
+	}
+	return nil
 }
 
 // fileSource discovers a group's instances in a file.
