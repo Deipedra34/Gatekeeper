@@ -2,8 +2,10 @@ package admin
 
 import (
 	"encoding/base64"
+	"encoding/csv"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"gatekeeper/internal/config"
@@ -79,9 +81,55 @@ func (s *Server) quotaUsage(w http.ResponseWriter, r *http.Request) {
 	if next != "" {
 		nextCursor = base64.RawURLEncoding.EncodeToString([]byte(next))
 	}
+	if wantsCSV(r) {
+		writeUsageCSV(w, page, nextCursor, len(rows))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"period": period, "total": len(rows), "usage": page, "next_cursor": nextCursor,
 	})
+}
+
+// wantsCSV reports whether the usage export is asked for as CSV:
+// ?format=csv, or Accept: text/csv.
+func wantsCSV(r *http.Request) bool {
+	if f := r.URL.Query().Get("format"); f != "" {
+		return f == "csv"
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/csv")
+}
+
+// writeUsageCSV writes a page of the usage export as CSV, one row per
+// client and group. The next page's cursor and the total row count go in
+// the X-Next-Cursor and X-Total-Count headers.
+func writeUsageCSV(w http.ResponseWriter, rows []quota.UsageRow, next string, total int) {
+	h := w.Header()
+	h.Set("Content-Type", "text/csv; charset=utf-8")
+	h.Set("Content-Disposition", `attachment; filename="quota-usage.csv"`)
+	h.Set("X-Total-Count", strconv.Itoa(total))
+	if next != "" {
+		h.Set("X-Next-Cursor", next)
+	}
+	w.WriteHeader(http.StatusOK)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"client", "group", "period", "window_start", "window_end", "used"})
+	for _, row := range rows {
+		_ = cw.Write([]string{
+			csvSafe(row.Client), csvSafe(row.Group), row.Period,
+			row.WindowStart.Format(time.RFC3339), row.WindowEnd.Format(time.RFC3339),
+			strconv.FormatInt(row.Used, 10),
+		})
+	}
+	cw.Flush()
+}
+
+// csvSafe keeps a value a spreadsheet would run as a formula (a client
+// id is partly chosen by the client: a JWT subject) from being one.
+func csvSafe(v string) string {
+	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) {
+		return "'" + v
+	}
+	return v
 }
 
 func validPeriod(p string) bool {
