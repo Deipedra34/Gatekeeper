@@ -156,3 +156,34 @@ type QuotaOverride struct {
 	// leave out keep the tier's limit.
 	Limits QuotaLimits `yaml:"limits"`
 }
+
+// DefaultQuotaTimezone is the time zone calendar periods follow when
+// quotas.timezone is left out.
+const DefaultQuotaTimezone = "UTC"
+
+// applyDefaults fills in the settings left out. Booleans that default to
+// true are pointers, so an explicit false survives.
+func (q *QuotaConfig) applyDefaults() {
+	if q.Timezone == "" {
+		q.Timezone = DefaultQuotaTimezone
+	}
+	if q.OnStoreError == "" {
+		q.OnStoreError = QuotaFailOpen
+	}
+	if q.CountCacheHits == nil {
+		on := true
+		q.CountCacheHits = &on
+	}
+	if q.Headers == nil {
+		on := true
+		q.Headers = &on
+	}
+}
+
+// CountsCacheHits reports whether cache hits count toward quotas.
+func (q QuotaConfig) CountsCacheHits() bool {
+	return q.CountCacheHits == nil || *q.CountCacheHits
+}
+
+// HeadersEnabled reports whether responses carry the X-Quota-* headers.
+func (q QuotaConfig) HeadersEnabled() bool { return q.Headers == nil || *q.Headers }

@@ -557,6 +557,7 @@ func (c *Config) applyDefaults() {
 	c.applyCompressionDefaults()
 	c.applyMirrorDefaults()
 	c.applyDiscoveryDefaults()
+	c.Quotas.applyDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
