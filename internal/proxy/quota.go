@@ -140,3 +140,19 @@ func (w *quotaWriter) finalStatus() int {
 	}
 	return w.status
 }
+
+// quotaWriterOf finds the quotaWriter under w, if there's one: a split
+// route's variant recorder wraps it.
+func quotaWriterOf(w http.ResponseWriter) *quotaWriter {
+	for w != nil {
+		if qw, ok := w.(*quotaWriter); ok {
+			return qw
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}

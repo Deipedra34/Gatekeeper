@@ -115,6 +115,11 @@ func (r *Router) serveGRPC(w http.ResponseWriter, req *http.Request, rt *route) 
 		if vr, ok := c.w.(*variantRecorder); ok && !vr.reset {
 			vr.status = grpcwire.HTTPStatus(c.status)
 		}
+		// Quotas judge a call by its gRPC status too, so a failed call
+		// counts only with count_failed_requests.
+		if qw := quotaWriterOf(w); qw != nil {
+			qw.grpcStatus = grpcwire.HTTPStatus(c.status)
+		}
 	}()
 
 	// A call lives as long as its stream does: the server's read and
