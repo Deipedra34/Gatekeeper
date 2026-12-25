@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/middleware"
 	"gatekeeper/internal/quota"
 )
 
@@ -139,4 +140,56 @@ func validPeriod(p string) bool {
 		}
 	}
 	return false
+}
+
+// quotaClient resolves the {client} path segment of the quota endpoints.
+// A client is named the way the usage export names it: "key:<12 hex>"
+// for an API key (never the key itself), "jwt:<id>", "mtls:<id>",
+// "introspection:<id>", or an IP address. Its tier is ?tier=, or else
+// what rate_limit.clients says for it, or "default".
+func (s *Server) quotaClient(w http.ResponseWriter, r *http.Request) (quota.Client, bool) {
+	cfg := s.gw.Config()
+	id := r.PathValue("client")
+	if !config.ValidQuotaClient(id) {
+		writeError(w, http.StatusBadRequest, codeBadRequest,
+			"name the client key:<12 hex chars> (an API key's fingerprint, never the key), jwt:<id>, mtls:<id>, introspection:<id>, or an IP address")
+		return quota.Client{}, false
+	}
+	c := quota.Client{ID: id, Tier: "default"}
+	if t, ok := cfg.RateLimit.Clients[id]; ok {
+		c.Tier = t
+	} else if strings.HasPrefix(id, "key:") {
+		for k, t := range cfg.RateLimit.Clients {
+			if middleware.APIKeyFingerprint(k) == id {
+				c.Tier = t
+			}
+		}
+	}
+	if t := r.URL.Query().Get("tier"); t != "" {
+		if _, ok := cfg.RateLimit.Tiers[t]; !ok {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "no rate_limit tier named "+t)
+			return quota.Client{}, false
+		}
+		c.Tier = t
+	}
+	return c, true
+}
+
+// getQuota serves GET /admin/v1/quotas/{client}: the client's usage of
+// every quota period and group it has, with its overrides and grants.
+func (s *Server) getQuota(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.quotaEngine(w)
+	if !ok {
+		return
+	}
+	c, ok := s.quotaClient(w, r)
+	if !ok {
+		return
+	}
+	u, err := e.Usage(r.Context(), c)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, codeInternal, "reading quota usage failed (is the store reachable?)")
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
 }
