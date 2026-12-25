@@ -193,3 +193,56 @@ func (s *Server) getQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, u)
 }
+
+// quotaResetRequest is the optional body of POST
+// /admin/v1/quotas/{client}/reset: which group ("" for the account-wide
+// quota) and period to clear. Left out, everything is cleared.
+type quotaResetRequest struct {
+	Group  string `json:"group"`
+	Period string `json:"period"`
+}
+
+// resetQuota serves POST /admin/v1/quotas/{client}/reset: it clears the
+// client's usage in the current windows, and supports ?dry_run=true.
+func (s *Server) resetQuota(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.quotaEngine(w)
+	if !ok {
+		return
+	}
+	c, ok := s.quotaClient(w, r)
+	if !ok {
+		return
+	}
+	var req quotaResetRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	scope := ""
+	if req.Group != "" {
+		if scope, ok = e.ScopeFor(req.Group); !ok {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "no quota group "+req.Group)
+			return
+		}
+	}
+	if req.Period != "" && !validPeriod(req.Period) {
+		writeError(w, http.StatusBadRequest, codeBadRequest, "unknown period "+req.Period)
+		return
+	}
+	noteAuditTarget(w, "quota of "+c.ID)
+	dry := dryRun(r)
+	cleared := 0
+	if !dry {
+		n, err := e.Reset(r.Context(), c.ID, scope, req.Period)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, codeInternal, "resetting quota usage failed (is the store reachable?)")
+			return
+		}
+		cleared = n
+	}
+	u, err := e.Usage(r.Context(), c)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, codeInternal, "reading quota usage failed (is the store reachable?)")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"action": "quota.reset", "dry_run": dry, "counters_cleared": cleared, "quota": u})
+}
