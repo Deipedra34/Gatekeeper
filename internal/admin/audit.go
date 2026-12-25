@@ -78,7 +78,20 @@ func (a *auditLog) Close() error {
 // never written to the log. Paths that matched no endpoint are cut
 // short.
 func auditPath(path string, matched bool) string {
-	const prefix = "/admin/v1/ratelimits/"
+	for _, prefix := range []string{"/admin/v1/ratelimits/", "/admin/v1/quotas/"} {
+		if p, ok := redactClientPath(path, prefix); ok {
+			return p
+		}
+	}
+	if !matched && len(path) > 100 {
+		return path[:100] + "..."
+	}
+	return path
+}
+
+// redactClientPath redacts the client segment after prefix in path,
+// unless it's in a form that can't be a secret.
+func redactClientPath(path, prefix string) (string, bool) {
 	if rest, ok := strings.CutPrefix(path, prefix); ok {
 		client, tail, _ := strings.Cut(rest, "/")
 		if !safeClientLabel(client) {
@@ -87,18 +100,18 @@ func auditPath(path string, matched bool) string {
 		if tail != "" {
 			tail = "/" + tail
 		}
-		return prefix + client + tail
+		return prefix + client + tail, true
 	}
-	if !matched && len(path) > 100 {
-		return path[:100] + "..."
-	}
-	return path
+	return "", false
 }
 
 // safeClientLabel reports whether a client identifier is in one of the
 // forms Gatekeeper itself puts in metrics and logs.
 func safeClientLabel(s string) bool {
-	for _, p := range []string{"key:", "jwt:", "mtls:"} {
+	if s == "usage" {
+		return true
+	}
+	for _, p := range []string{"key:", "jwt:", "mtls:", "introspection:"} {
 		if strings.HasPrefix(s, p) {
 			return true
 		}
