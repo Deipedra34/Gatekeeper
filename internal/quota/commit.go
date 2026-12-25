@@ -28,7 +28,7 @@ func (e *Engine) Commit(ctx context.Context, d *Decision) error {
 	if err != nil {
 		return err
 	}
-	e.committed(d, after)
+	e.committed(ctx, d, after)
 	return nil
 }
 
@@ -37,7 +37,7 @@ func (e *Engine) Commit(ctx context.Context, d *Decision) error {
 // request did it: usage before the request is worked out from the new
 // value, not from what Check read, so of several concurrent requests
 // only the one whose increment crossed the limit logs it.
-func (e *Engine) committed(d *Decision, after []int64) {
+func (e *Engine) committed(ctx context.Context, d *Decision, after []int64) {
 	if e.metrics != nil {
 		e.metrics.QuotaConsumed.WithLabelValues(d.Client.Tier, d.Route).Add(float64(d.Cost))
 	}
@@ -54,6 +54,7 @@ func (e *Engine) committed(d *Decision, after []int64) {
 					strconv.FormatFloat(t, 'f', -1, 64)).Inc()
 			}
 		}
+		e.noteHot(ctx, d, c, before, now)
 		if before < c.Limit && now >= c.Limit {
 			e.log.Printf("quota: client %s (tier %s) has used its %s quota%s of %d; it resets %s",
 				d.Client.ID, d.Client.Tier, c.Period, scopeSuffix(c.Scope), c.Limit, c.Reset.UTC().Format(time.RFC3339))

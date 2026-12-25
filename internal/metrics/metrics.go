@@ -348,6 +348,8 @@ type Metrics struct {
 	// uncounted).
 	QuotaStoreErrors *prometheus.CounterVec
 
+	quotaHot *quotaHotCollector
+
 	backends *backendCollector
 }
 
@@ -1004,6 +1006,9 @@ func New() *Metrics {
 			Name: "gatekeeper_quota_store_errors_total",
 			Help: "Total number of quota store failures, by operation (check, commit) and outcome (allowed, refused, uncounted).",
 		}, []string{"operation", "outcome"}),
+		quotaHot: &quotaHotCollector{desc: prometheus.NewDesc("gatekeeper_quota_clients_above_threshold",
+			"Number of clients that have used at least 80% of a calendar quota period in its current window, by tier, group (\"-\" for the account-wide quota), and period.",
+			[]string{"tier", "group", "period"}, nil)},
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1094,10 +1099,45 @@ func New() *Metrics {
 		m.QuotaConsumed,
 		m.QuotaSoftLimitWarnings,
 		m.QuotaStoreErrors,
+		m.quotaHot,
 	)
 
 	return m
 }
+
+// QuotaHot is how many clients of a tier are at or past 80% of one quota
+// period, for /metrics.
+type QuotaHot struct {
+	Tier, Group, Period string
+	Clients             int64
+}
+
+// quotaHotCollector reports, at scrape time, how many clients are at or
+// past 80% of each quota period.
+type quotaHotCollector struct {
+	desc   *prometheus.Desc
+	source atomic.Pointer[func() []QuotaHot]
+}
+
+func (c *quotaHotCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *quotaHotCollector) Collect(ch chan<- prometheus.Metric) {
+	src := c.source.Load()
+	if src == nil {
+		return
+	}
+	for _, h := range (*src)() {
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(h.Clients), h.Tier, h.Group, h.Period)
+	}
+}
+
+// SetQuotaHotSource tells /metrics where to read how many clients are
+// past 80% of their quotas.
+func (m *Metrics) SetQuotaHotSource(src func() []QuotaHot) { m.quotaHot.source.Store(&src) }
+
+// QuotaHotCollector is the collector behind
+// gatekeeper_quota_clients_above_threshold, exposed for tests.
+func (m *Metrics) QuotaHotCollector() prometheus.Collector { return m.quotaHot }
 
 // Handler returns the http.Handler that should be mounted at the
 // configured metrics path (default /metrics).
