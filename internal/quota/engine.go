@@ -165,6 +165,13 @@ func (e *Engine) Check(ctx context.Context, req Request, client Client) (*Decisi
 	if len(applicable) == 0 {
 		return nil, nil
 	}
+	admin, _, err := e.loadAdmin(ctx, client.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range applicable {
+		admin.apply(a.scope.name, a.limits)
+	}
 
 	now := e.now()
 	d := &Decision{Client: client, Route: req.Route, Cost: e.costs.For(req), At: now}
