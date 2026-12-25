@@ -3,6 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -129,4 +132,105 @@ func toInt64(v any) (int64, error) {
 		return 0, errors.New("store: unexpected reply type from redis script")
 	}
 	return n, nil
+}
+
+// addCountersScript adds ARGV[1] to every key in KEYS in one atomic step
+// and returns their new values. A key without an expiry (one INCRBY just
+// created) gets the matching ARGV[i+1], an absolute Unix time in
+// milliseconds; one that already exists keeps the expiry it has.
+const addCountersScript = `
+local out = {}
+for i, key in ipairs(KEYS) do
+	out[i] = redis.call("INCRBY", key, ARGV[1])
+	if redis.call("PTTL", key) == -1 then
+		redis.call("PEXPIREAT", key, ARGV[i + 1])
+	end
+end
+return out
+`
+
+// AddCounters implements Counters. It's one Lua script, so a request's
+// counters move together and no concurrent update, from this instance or
+// another, is lost.
+func (s *RedisStore) AddCounters(ctx context.Context, keys []string, n int64, expireAt []time.Time) ([]int64, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, n)
+	for i := range keys {
+		at := time.Now().Add(time.Hour)
+		if i < len(expireAt) {
+			at = expireAt[i]
+		}
+		args = append(args, at.UnixMilli())
+	}
+	res, err := s.client.Eval(ctx, addCountersScript, keys, args...).Result()
+	if err != nil {
+		return nil, err
+	}
+	vals, ok := res.([]any)
+	if !ok || len(vals) != len(keys) {
+		return nil, errors.New("store: unexpected reply from redis counter script")
+	}
+	out := make([]int64, len(vals))
+	for i, v := range vals {
+		if out[i], err = toInt64(v); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// LoadCounters implements Counters with a single MGET.
+func (s *RedisStore) LoadCounters(ctx context.Context, keys []string) ([]int64, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	vals, err := s.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int64, len(keys))
+	for i, v := range vals {
+		str, ok := v.(string)
+		if !ok {
+			continue // nil: no such key
+		}
+		if out[i], err = strconv.ParseInt(str, 10, 64); err != nil {
+			return nil, fmt.Errorf("store: counter %s holds %q, not a number", keys[i], str)
+		}
+	}
+	return out, nil
+}
+
+// ScanKeys implements Counters with SCAN, so a large keyspace is walked
+// in steps instead of blocking Redis the way KEYS would.
+func (s *RedisStore) ScanKeys(ctx context.Context, prefix string) ([]string, error) {
+	match := globEscape(prefix) + "*"
+	var out []string
+	var cursor uint64
+	for {
+		keys, next, err := s.client.Scan(ctx, cursor, match, 1000).Result()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, keys...)
+		if cursor = next; cursor == 0 {
+			return out, nil
+		}
+	}
+}
+
+// globEscape escapes the characters Redis's MATCH treats as patterns.
+func globEscape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '*', '?', '[', ']', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
