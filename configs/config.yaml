@@ -775,3 +775,28 @@ transform:
 #   # More paths never faulted, on top of /metrics, /healthz, /health,
 #   # /livez, /readyz, and /_dashboard. A trailing "/" exempts a prefix.
 #   exempt_paths: ["/status", "/internal/"]
+
+# Usage quotas: the TOTAL number of requests a client may make per period,
+# separate from rate_limit (how fast it may send). Counters live in the
+# storage backend above, so instances sharing Redis share totals. Off by
+# default; routes and tiers not named here behave exactly as before.
+# quotas:
+#   enabled: true
+#   timezone: UTC                  # calendar periods reset at 00:00 here
+#   on_store_error: fail_open      # or fail_closed (503)
+#   count_failed_requests: false   # 5xx and unanswered requests are free
+#   count_cache_hits: true
+#   headers: true                  # X-Quota-Limit / -Remaining / -Reset
+#   soft_limits: [80, 95]          # X-Quota-Warning past these percentages
+#   routes: ["/api"]               # what tiers cover; empty = every route
+#   tiers:
+#     free:    { monthly: 10000, daily: 1000 }
+#     premium: { monthly: 1000000 }
+#   groups:
+#     - name: reports
+#       routes: ["/api/reports"]
+#       tiers: { free: { rolling_24h: 50 } }
+#   costs:
+#     - { route: "/api/reports", methods: [POST], cost: 10 }
+#   overrides:
+#     - { jwt_subject: "partner-42", limits: { monthly: 50000 } }
