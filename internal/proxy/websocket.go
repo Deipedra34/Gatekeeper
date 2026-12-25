@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"gatekeeper/internal/quota"
 	"io"
 	"log"
 	"net"
@@ -141,6 +142,7 @@ func (r *Router) serveWebSocket(w http.ResponseWriter, req *http.Request, rt *ro
 	release := b.Acquire()
 	defer release()
 
+	quota.MarkSent(req.Context())
 	backendConn, backendReader, resp, err := dialBackendWebSocket(hsCtx, req, rt, b)
 	if err != nil {
 		r.recordHandshake(rt, b, false)
@@ -197,6 +199,11 @@ func (r *Router) serveWebSocket(w http.ResponseWriter, req *http.Request, rt *ro
 	}
 	hsSpan.SetAttributes(tracing.AttrHTTPStatus.Int(http.StatusSwitchingProtocols))
 	endHandshake()
+	// A connection uses quota once, when it opens: settled now, not when
+	// it closes, which may be hours away.
+	if u := quota.UsageFrom(req.Context()); u != nil {
+		r.settleQuota(req, u, http.StatusSwitchingProtocols)
+	}
 
 	_, connSpan := tracing.Start(req.Context(), tracing.SpanWebSocketConnection,
 		trace.WithAttributes(backendAttrs(b, tracing.AttrHTTPRoute.String(rt.label))...))
