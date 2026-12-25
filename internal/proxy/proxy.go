@@ -758,6 +758,8 @@ func (r *Router) serveWithCache(w http.ResponseWriter, req *http.Request, rt *ro
 	span.End()
 	if hit {
 		r.recordCache(rt.label, true)
+		// Counted per quotas.count_cache_hits; it never reached a backend.
+		quota.MarkCacheHit(ctx)
 		writeCachedEntry(w, entry)
 		return
 	}
