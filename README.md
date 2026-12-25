@@ -3019,6 +3019,34 @@ overrides, and grants live in the store and are kept.
 | Headers | `X-RateLimit-Limit`, `X-RateLimit-Remaining` | `X-Quota-Limit`, `X-Quota-Remaining`, `X-Quota-Reset` |
 | Typical use | protect backends from bursts | plans, billing, fair use |
 
+### Quota headers with curl
+
+```bash
+$ curl -si -H "X-API-Key: $KEY" http://localhost:8080/api/items | grep -i x-quota
+X-Quota-Limit: 10000
+X-Quota-Remaining: 8001
+X-Quota-Reset: 1798761600
+X-Quota-Period: monthly
+X-Quota-Warning: 80% of the monthly quota used (soft limit 80%)
+
+# Once it runs out:
+$ curl -si -H "X-API-Key: $KEY" http://localhost:8080/api/items
+HTTP/1.1 429 Too Many Requests
+Retry-After: 518400
+Content-Type: application/json
+
+{"error":"quota_exceeded","message":"monthly quota exceeded: 10000 of 10000 used; it resets at 2027-01-01T00:00:00Z","period":"monthly","limit":10000,"used":10000,"cost":1,"reset":"2027-01-01T00:00:00Z","retry_after_seconds":518400,"exceeded":[...]}
+
+# A client's usage, a temporary grant, and a CSV export:
+$ curl -s -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/quotas/key:3f9c1b7e5a2d
+$ curl -s -X POST -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/quotas/key:3f9c1b7e5a2d/grant \
+    -d '{"period":"monthly","amount":1000,"ttl":"72h"}'
+$ curl -s -H "Authorization: Bearer $ADMIN" "localhost:9090/admin/v1/quotas/usage?period=monthly&format=csv"
+```
+
+A gRPC call refused by a quota gets `RESOURCE_EXHAUSTED`, with the same
+message as `grpc-message` and the headers as response metadata.
+
 **Admin API.** `GET /admin/v1/quotas/{client}`,
 `POST /admin/v1/quotas/{client}/reset`, `POST /admin/v1/quotas/{client}/grant`
 (`{"period":"daily","amount":500,"ttl":"24h"}`),
