@@ -34,6 +34,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /admin/v1/introspection", s.introspection)
 	s.mux.HandleFunc("GET /admin/v1/mirror/{route}/diffs", s.getMirrorDiffs)
 	s.mux.HandleFunc("GET /admin/v1/discovery", s.listDiscovery)
+	s.mux.HandleFunc("GET /admin/v1/quotas/usage", s.quotaUsage)
 
 	s.mux.HandleFunc("POST /admin/v1/reload", s.reloadConfig)                 // dry_run
 	s.mux.HandleFunc("POST /admin/v1/cache/purge", s.purgeCache)              // destructive, dry_run
@@ -379,7 +380,7 @@ func (s *Server) inspector(w http.ResponseWriter, r *http.Request) (rateLimitCli
 	return c, in, true
 }
 
-func quota(c rateLimitClient, algorithm string, res ratelimiter.Result) map[string]any {
+func rateLimitState(c rateLimitClient, algorithm string, res ratelimiter.Result) map[string]any {
 	return map[string]any{
 		"client": c.label, "tier": c.tier, "algorithm": algorithm,
 		"limit": res.Limit, "remaining": res.Remaining, "allowed": res.Allowed,
@@ -397,7 +398,7 @@ func (s *Server) getRateLimit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, codeInternal, "reading rate limit state failed (is the store reachable?)")
 		return
 	}
-	writeJSON(w, http.StatusOK, quota(c, s.gw.Config().RateLimit.Algorithm, res))
+	writeJSON(w, http.StatusOK, rateLimitState(c, s.gw.Config().RateLimit.Algorithm, res))
 }
 
 func (s *Server) resetRate(w http.ResponseWriter, r *http.Request) {
@@ -417,7 +418,7 @@ func (s *Server) resetRate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, codeInternal, "reading rate limit state failed (is the store reachable?)")
 		return
 	}
-	resp := quota(c, s.gw.Config().RateLimit.Algorithm, res)
+	resp := rateLimitState(c, s.gw.Config().RateLimit.Algorithm, res)
 	resp["action"], resp["dry_run"] = "ratelimit.reset", dry
 	writeJSON(w, http.StatusOK, resp)
 }
