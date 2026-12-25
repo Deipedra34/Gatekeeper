@@ -55,6 +55,10 @@ const (
 	// SpanMirror is a mirrored request to a shadow backend: a child of
 	// the request's server span, linked to it too, ending after it.
 	SpanMirror = "mirror"
+
+	// SpanQuota is the usage quota check of a request on a route with a
+	// quota.
+	SpanQuota = "quota"
 )
 
 // Attribute keys. Standard OpenTelemetry semantic-convention names are
@@ -171,6 +175,17 @@ const (
 
 	AttrWSRejectReason = attribute.Key("gatekeeper.websocket.reject_reason")
 	AttrWSCloseReason  = attribute.Key("gatekeeper.websocket.close_reason")
+
+	// Quota attributes, on the quota span: whether a quota refused the
+	// request, what's left of the tightest one after it, its period and
+	// group, and what the request costs. quota.store_error marks a check
+	// the store failed.
+	AttrQuotaExceeded   = attribute.Key("quota.exceeded")
+	AttrQuotaRemaining  = attribute.Key("quota.remaining")
+	AttrQuotaPeriod     = attribute.Key("gatekeeper.quota.period")
+	AttrQuotaGroup      = attribute.Key("gatekeeper.quota.group")
+	AttrQuotaCost       = attribute.Key("gatekeeper.quota.cost")
+	AttrQuotaStoreError = attribute.Key("gatekeeper.quota.store_error")
 )
 
 // Start starts a span named name as a child of the span in ctx, on the
