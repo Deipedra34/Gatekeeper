@@ -78,3 +78,40 @@ func (e *Engine) Export(ctx context.Context, period string, at time.Time) ([]Usa
 	})
 	return rows, nil
 }
+
+// Export page sizes.
+const (
+	DefaultPageSize = 100
+	MaxPageSize     = 1000
+)
+
+// Page returns the rows after cursor (the Cursor of the last row of the
+// previous page, "" for the first page), at most size of them, and the
+// cursor of the next page, "" on the last one. Rows are sorted, so a
+// cursor stays valid while usage changes: a client that first uses quota
+// between two pages shows up on a later page, or not at all if it sorts
+// before the cursor.
+func Page(rows []UsageRow, cursor string, size int) ([]UsageRow, string) {
+	if size <= 0 {
+		size = DefaultPageSize
+	}
+	size = min(size, MaxPageSize)
+	start := 0
+	if cursor != "" {
+		start, _ = slices.BinarySearchFunc(rows, cursor, func(r UsageRow, c string) int {
+			return strings.Compare(r.Cursor(), c)
+		})
+		if start < len(rows) && rows[start].Cursor() == cursor {
+			start++
+		}
+	}
+	end := min(start+size, len(rows))
+	page := rows[start:end]
+	if end < len(rows) && len(page) > 0 {
+		return page, page[len(page)-1].Cursor()
+	}
+	return page, ""
+}
+
+// Cursor identifies r's place in the export's order.
+func (r UsageRow) Cursor() string { return r.Client + "\x00" + r.Group }
