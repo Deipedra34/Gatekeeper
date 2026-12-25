@@ -51,6 +51,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /admin/v1/discovery/{group}/refresh", s.refreshDiscovery)
 	s.mux.HandleFunc("POST /admin/v1/quotas/{client}/reset", s.resetQuota) // destructive, dry_run
 	s.mux.HandleFunc("POST /admin/v1/quotas/{client}/grant", s.grantQuota)
+	s.mux.HandleFunc("PUT /admin/v1/quotas/{client}/override", s.overrideQuota)
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
