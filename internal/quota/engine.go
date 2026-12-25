@@ -169,11 +169,11 @@ func (e *Engine) Check(ctx context.Context, req Request, client Client) (*Decisi
 	if err != nil {
 		return nil, err
 	}
+	now := e.now()
 	for _, a := range applicable {
-		admin.apply(a.scope.name, a.limits)
+		admin.apply(a.scope.name, a.limits, now)
 	}
 
-	now := e.now()
 	d := &Decision{Client: client, Route: req.Route, Cost: e.costs.For(req), At: now}
 	var keys []string
 	for _, a := range applicable {

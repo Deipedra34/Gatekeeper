@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strconv"
 	"time"
 
 	"gatekeeper/internal/config"
@@ -21,6 +23,20 @@ type adminState struct {
 	// Overrides are limits by scope, laid over the tier's and any config
 	// override's.
 	Overrides map[string]config.QuotaLimits `json:"overrides,omitempty"`
+	// Grants are temporary extra quota.
+	Grants []Grant `json:"grants,omitempty"`
+}
+
+// Grant is extra quota given to a client for a while: Amount more units
+// in one period of one scope, until ExpiresAt. Grants add up, and add to
+// whatever limit applies, override included.
+type Grant struct {
+	ID        string    `json:"id"`
+	Scope     string    `json:"scope"`
+	Period    string    `json:"period"`
+	Amount    int64     `json:"amount"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 const adminPrefix = "quota-admin:"
@@ -82,17 +98,41 @@ func (e *Engine) updateAdmin(ctx context.Context, client string, fn func(*adminS
 }
 
 // ttl is how long st must be kept, and whether it must be kept at all:
-// overrides forever (0), nothing not at all.
-func (st adminState) ttl(time.Time) (time.Duration, bool) {
+// with an override, forever (0); with grants only, until the last one
+// expires; with neither, not at all.
+func (st adminState) ttl(now time.Time) (time.Duration, bool) {
 	if len(st.Overrides) > 0 {
 		return 0, true
 	}
-	return 0, false
+	var last time.Time
+	for _, g := range st.Grants {
+		if g.ExpiresAt.After(last) {
+			last = g.ExpiresAt
+		}
+	}
+	if !last.After(now) {
+		return 0, false
+	}
+	return last.Sub(now), true
 }
 
-// apply lays st's override for scope over limits, in place.
-func (st adminState) apply(scope string, limits map[string]int64) {
+// apply lays st's override for scope over limits, in place, then adds
+// the grants for scope still in force at now to the periods limits has.
+func (st adminState) apply(scope string, limits map[string]int64, now time.Time) {
 	maps.Copy(limits, st.Overrides[scope])
+	for _, g := range st.Grants {
+		if g.Scope != scope || !now.Before(g.ExpiresAt) {
+			continue
+		}
+		if n, ok := limits[g.Period]; ok {
+			limits[g.Period] = n + g.Amount
+		}
+	}
+}
+
+// dropExpired removes the grants that expired by now.
+func (st *adminState) dropExpired(now time.Time) {
+	st.Grants = slices.DeleteFunc(st.Grants, func(g Grant) bool { return !now.Before(g.ExpiresAt) })
 }
 
 // SetOverride stores limits as client's own in scope (AccountScope or a
@@ -127,4 +167,39 @@ func (e *Engine) SetOverride(ctx context.Context, client, scope string, limits c
 		return nil
 	})
 	return err
+}
+
+// maxGrants bounds a client's grants in force at once.
+const maxGrants = 32
+
+// AddGrant gives client amount more units of period in scope until
+// expiresAt, and returns the grant. Like an override, it applies where
+// the client has that quota.
+func (e *Engine) AddGrant(ctx context.Context, client, scope, period string, amount int64, expiresAt time.Time) (Grant, error) {
+	if _, ok := e.policy.scopes[scope]; !ok {
+		return Grant{}, fmt.Errorf("quota: no quota %q", scope)
+	}
+	if _, ok := e.policy.periods[period]; !ok {
+		return Grant{}, fmt.Errorf("quota: unknown period %q", period)
+	}
+	now := e.now()
+	if amount <= 0 {
+		return Grant{}, errors.New("quota: a grant's amount must be positive")
+	}
+	if !expiresAt.After(now) {
+		return Grant{}, errors.New("quota: a grant must expire in the future")
+	}
+	g := Grant{
+		ID: strconv.FormatInt(now.UnixNano(), 36), Scope: scope, Period: period, Amount: amount,
+		CreatedAt: now.UTC(), ExpiresAt: expiresAt.UTC(),
+	}
+	_, err := e.updateAdmin(ctx, client, func(st *adminState) error {
+		st.dropExpired(now)
+		if len(st.Grants) >= maxGrants {
+			return fmt.Errorf("quota: client already has %d grants in force", maxGrants)
+		}
+		st.Grants = append(st.Grants, g)
+		return nil
+	})
+	return g, err
 }
