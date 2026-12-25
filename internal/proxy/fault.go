@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"gatekeeper/internal/quota"
 	"io"
 	"net"
 	"net/http"
@@ -165,6 +166,9 @@ func (t *retryTransport) roundTrip(req *http.Request, b *lb.Backend) (*http.Resp
 			mc.markForwarded()
 		}
 	}
+	// Past the breaker and any injected fault: the request is really
+	// going to a backend, so it may use quota (see quota.Usage.Counts).
+	quota.MarkSent(req.Context())
 	return b.Settings().Transport.RoundTrip(req)
 }
 
