@@ -2938,6 +2938,82 @@ curl -s localhost:8080/metrics | grep gatekeeper_discovery_instances
 
 Add `--profile consul` to also start a Consul dev agent and a `consul-backend` service whose replicas register themselves, served on `/api/consul`. A plain `docker-compose up` runs the stack without any of this.
 
+## Usage quotas
+
+A quota caps the **total** number of requests a client may make per
+period: `hourly`, `daily`, or `monthly` (calendar periods), or
+`rolling_24h` and `rolling_30d`. It's off by default, and routes and tiers
+it doesn't name behave exactly as before: no store access, no headers.
+
+A client's quota tier is its rate-limit tier (from `rate_limit.clients`,
+a JWT tier claim, a certificate mapping, or introspection). The client is
+whoever auth verified: `jwt:<sub>`, `mtls:<cn>`, `introspection:<id>`, an
+API key as `key:<fingerprint>`, and otherwise the client's address.
+
+```yaml
+quotas:
+  enabled: true
+  timezone: Europe/Istanbul      # monthly quotas reset at 00:00 on the 1st, here
+  soft_limits: [80, 95]          # X-Quota-Warning past these percentages
+  routes: ["/api"]               # covered by tiers below; empty = every route
+  tiers:
+    free:    { monthly: 10000 }  # a monthly free tier limit
+    premium: { monthly: 1000000, daily: 100000 }
+  groups:                        # per route group, counted apart
+    - name: reports
+      routes: ["/api/reports"]
+      tiers: { free: { rolling_24h: 50 } }   # a rolling period
+  costs:                         # per route or method; default 1
+    - { route: "/api/reports", methods: [POST], cost: 10 }
+    - { route: "/grpc", grpc_method: "pkg.Search/Query", cost: 5 }
+    - { route: "/ws", websocket: true, cost: 3 }
+  overrides:                     # a client's own limit
+    - { api_key: "partner-key", limits: { monthly: 50000 } }
+    - { jwt_subject: "acme", group: reports, limits: { rolling_24h: 500 } }
+```
+
+**What counts.** A request counts once it was actually forwarded and the
+backend answered below 500. Requests refused by access control, auth,
+validation, the rate limiter, or the quota itself never count, nor do
+mirrored copies or retries (a retried request counts once).
+`count_failed_requests` (default `false`) counts 5xx and unanswered
+requests too; `count_cache_hits` (default `true`) counts cache hits. A
+WebSocket connection counts once, at its handshake; a gRPC call is judged
+by its gRPC status.
+
+**Order.** access control → auth → rate limit → (router) validation →
+**quota check** → traffic split → faults → transforms → cache → backend
+(retries) → **quota commit**. Because the check and the commit are
+separate, concurrent requests of one client can overshoot a limit by as
+many as are in flight at once; the counters themselves are exact.
+
+**Periods and clocks.** Calendar periods follow `timezone` (default UTC):
+an hour starts at :00 on that wall clock, a day at midnight, a month at
+midnight on the 1st, so months are 28–31 days (29-day Februaries in leap
+years). On DST days a day is 23 or 25 hours long, and the hour repeated in
+autumn is two separate hourly windows. Rolling periods count in UTC
+buckets (hours for `rolling_24h`, days for `rolling_30d`): the current
+bucket and the ones before it, so a request stops counting when its bucket
+drops out. Every instance uses its own clock; keep them NTP-synced.
+
+**Store.** Counters live in the storage backend with atomic increments
+(a Lua script on Redis) and expire an hour after their period ends (plus
+`retention`). With Redis, instances share totals; while Redis is down the
+existing in-memory fallback counts per instance. If the store fails
+outright, `on_store_error` decides: `fail_open` (default, logged loudly)
+or `fail_closed` (503).
+
+**Reload.** SIGHUP applies new limits to the next request; counters,
+overrides, and grants live in the store and are kept.
+
+**Admin API.** `GET /admin/v1/quotas/{client}`,
+`POST /admin/v1/quotas/{client}/reset`, `POST /admin/v1/quotas/{client}/grant`
+(`{"period":"daily","amount":500,"ttl":"24h"}`),
+`PUT /admin/v1/quotas/{client}/override` (`{"limits":{"monthly":5000}}`),
+and `GET /admin/v1/quotas/usage?period=monthly[&format=csv&limit=&cursor=]`,
+all authenticated and audit logged. Per-client usage is only here: the
+`gatekeeper_quota_*` metrics have no client label.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
