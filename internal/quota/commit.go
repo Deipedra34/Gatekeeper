@@ -37,6 +37,9 @@ func (e *Engine) Commit(ctx context.Context, d *Decision) error {
 // value, not from what Check read, so of several concurrent requests
 // only the one whose increment crossed the limit logs it.
 func (e *Engine) committed(d *Decision, after []int64) {
+	if e.metrics != nil {
+		e.metrics.QuotaConsumed.WithLabelValues(d.Client.Tier, d.Route).Add(float64(d.Cost))
+	}
 	for i, c := range d.Checks {
 		if i >= len(after) {
 			return

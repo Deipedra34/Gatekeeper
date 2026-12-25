@@ -330,6 +330,14 @@ type Metrics struct {
 	DiscoveryDNSLookupDuration *prometheus.HistogramVec
 	DiscoveryReconnects        *prometheus.CounterVec
 
+	// QuotaExceeded counts requests refused because a quota ran out, by
+	// tier, route, and the period that ran out. QuotaConsumed counts the
+	// quota units requests used, by tier and route. Neither has a client
+	// label: per-client usage is in the admin API, so the number of
+	// series stays bounded by the config however many clients there are.
+	QuotaExceeded *prometheus.CounterVec
+	QuotaConsumed *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -970,6 +978,14 @@ func New() *Metrics {
 			Name: "gatekeeper_discovery_watch_reconnects_total",
 			Help: "Total number of service discovery watches and blocking queries that dropped and were started again, by group and source.",
 		}, []string{"group", "source"}),
+		QuotaExceeded: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_quota_exceeded_total",
+			Help: "Total number of requests refused with 429 because a usage quota ran out, by tier, route, and period.",
+		}, []string{"tier", "route", "period"}),
+		QuotaConsumed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_quota_consumed_units_total",
+			Help: "Total quota units used by requests that counted toward a quota, by tier and route.",
+		}, []string{"tier", "route"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1056,6 +1072,8 @@ func New() *Metrics {
 		m.DiscoveryRejectedAddresses,
 		m.DiscoveryDNSLookupDuration,
 		m.DiscoveryReconnects,
+		m.QuotaExceeded,
+		m.QuotaConsumed,
 	)
 
 	return m

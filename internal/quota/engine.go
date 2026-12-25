@@ -222,3 +222,16 @@ func windowSpan(p Period, w Window) Window {
 	}
 	return w
 }
+
+// Refused records that d's request was refused: counted per tier, route,
+// and each period that ran out, and logged, rate-limited.
+func (e *Engine) Refused(d *Decision) {
+	for _, c := range d.Exceeded {
+		if e.metrics != nil {
+			e.metrics.QuotaExceeded.WithLabelValues(d.Client.Tier, d.Route, c.Period).Inc()
+		}
+	}
+	c := d.Exceeded[0]
+	e.log.Printf("quota: refused client %s (tier %s) on %s: %s quota%s of %d used up until %s",
+		d.Client.ID, d.Client.Tier, d.Route, c.Period, scopeSuffix(c.Scope), c.Limit, c.Reset.UTC().Format(time.RFC3339))
+}
