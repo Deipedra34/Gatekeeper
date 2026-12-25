@@ -3006,6 +3006,19 @@ or `fail_closed` (503).
 **Reload.** SIGHUP applies new limits to the next request; counters,
 overrides, and grants live in the store and are kept.
 
+### Quotas vs. rate limits
+
+| | Rate limit (`rate_limit`) | Quota (`quotas`) |
+|---|---|---|
+| Caps | how **fast** a client sends | how **much** it sends in all |
+| Window | seconds (token bucket, sliding or fixed window) | hour, day, month, rolling 24 h / 30 d |
+| Resets | continuously | at calendar boundaries in `timezone`, or as rolling buckets drop out |
+| Unit | one request | `cost` units per request (default 1) |
+| Counted | every request that reaches it | only requests actually forwarded (and cache hits, by default) |
+| Refusal | 429, `Retry-After` in seconds | 429, `Retry-After` until the next reset, JSON body with the period |
+| Headers | `X-RateLimit-Limit`, `X-RateLimit-Remaining` | `X-Quota-Limit`, `X-Quota-Remaining`, `X-Quota-Reset` |
+| Typical use | protect backends from bursts | plans, billing, fair use |
+
 **Admin API.** `GET /admin/v1/quotas/{client}`,
 `POST /admin/v1/quotas/{client}/reset`, `POST /admin/v1/quotas/{client}/grant`
 (`{"period":"daily","amount":500,"ttl":"24h"}`),
