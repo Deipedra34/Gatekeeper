@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"gatekeeper/internal/quota"
 	"io"
 	"log"
 	"math/rand"
@@ -156,6 +157,10 @@ type Router struct {
 	ownDiscovery bool
 	discoveryGen *discovery.Generation
 	dynamic      []*dynamicPool
+
+	// quota enforces usage quotas; nil when there are none (see
+	// WithQuota).
+	quota *quota.Engine
 }
 
 // Option customises a Router built by NewRouter.
@@ -622,6 +627,18 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if req, ok = r.validate(rt, w, req); !ok {
 			return
 		}
+	}
+
+	// After validation and auth, rate limiting, and access control
+	// before it: only a request every one of them let through is
+	// checked, and only one actually forwarded counts (see quota.go).
+	if r.quota != nil && r.quota.Covers(rt.label) {
+		var settle func()
+		var ok bool
+		if w, req, settle, ok = r.checkQuota(rt, w, req); !ok {
+			return
+		}
+		defer settle()
 	}
 
 	if rt.split != nil {
