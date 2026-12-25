@@ -59,6 +59,10 @@ type Config struct {
 	// FaultInjection is the global kill switch and safety settings for
 	// the routes' fault_injection sections. Left out, nothing is faulted.
 	FaultInjection FaultInjectionConfig `yaml:"fault_injection"`
+
+	// Quotas cap the total number of requests clients may make per
+	// period. Left out, nothing is counted.
+	Quotas QuotaConfig `yaml:"quotas"`
 }
 
 // ServerConfig controls the HTTP listener Gatekeeper itself exposes.
