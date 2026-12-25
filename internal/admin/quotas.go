@@ -246,3 +246,99 @@ func (s *Server) resetQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"action": "quota.reset", "dry_run": dry, "counters_cleared": cleared, "quota": u})
 }
+
+// quotaGrantRequest is the body of POST /admin/v1/quotas/{client}/grant:
+// amount more units of period in group ("" for the account-wide quota)
+// until expires_at, or for ttl ("24h") from now.
+type quotaGrantRequest struct {
+	Group     string    `json:"group"`
+	Period    string    `json:"period"`
+	Amount    int64     `json:"amount"`
+	ExpiresAt time.Time `json:"expires_at"`
+	TTL       string    `json:"ttl"`
+}
+
+// grantQuota serves POST /admin/v1/quotas/{client}/grant: temporary
+// extra quota, which expires on its own.
+func (s *Server) grantQuota(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.quotaEngine(w)
+	if !ok {
+		return
+	}
+	c, ok := s.quotaClient(w, r)
+	if !ok {
+		return
+	}
+	var req quotaGrantRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	scope, ok := e.ScopeFor(req.Group)
+	if !ok {
+		writeError(w, http.StatusBadRequest, codeBadRequest, "no quota group "+req.Group)
+		return
+	}
+	expires := req.ExpiresAt
+	switch {
+	case req.TTL != "" && !expires.IsZero():
+		writeError(w, http.StatusBadRequest, codeBadRequest, "set expires_at or ttl, not both")
+		return
+	case req.TTL != "":
+		d, err := time.ParseDuration(req.TTL)
+		if err != nil || d <= 0 {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "ttl must be a positive duration, e.g. 24h")
+			return
+		}
+		expires = time.Now().Add(d)
+	case expires.IsZero():
+		writeError(w, http.StatusBadRequest, codeBadRequest, "a grant needs expires_at or ttl")
+		return
+	}
+	noteAuditTarget(w, "quota grant of "+strconv.FormatInt(req.Amount, 10)+" "+req.Period+" to "+c.ID)
+	g, err := e.AddGrant(r.Context(), c.ID, scope, req.Period, req.Amount, expires)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"action": "quota.grant", "grant": g})
+}
+
+// quotaOverrideRequest is the body of PUT
+// /admin/v1/quotas/{client}/override: the client's own limits in group
+// ("" for the account-wide quota). Empty limits remove the override.
+type quotaOverrideRequest struct {
+	Group  string             `json:"group"`
+	Limits config.QuotaLimits `json:"limits"`
+}
+
+// overrideQuota serves PUT /admin/v1/quotas/{client}/override.
+func (s *Server) overrideQuota(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.quotaEngine(w)
+	if !ok {
+		return
+	}
+	c, ok := s.quotaClient(w, r)
+	if !ok {
+		return
+	}
+	var req quotaOverrideRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	scope, ok := e.ScopeFor(req.Group)
+	if !ok {
+		writeError(w, http.StatusBadRequest, codeBadRequest, "no quota group "+req.Group)
+		return
+	}
+	noteAuditTarget(w, "quota override of "+c.ID)
+	if err := e.SetOverride(r.Context(), c.ID, scope, req.Limits); err != nil {
+		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
+		return
+	}
+	u, err := e.Usage(r.Context(), c)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, codeInternal, "reading quota usage failed (is the store reachable?)")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"action": "quota.override", "quota": u})
+}
