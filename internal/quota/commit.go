@@ -33,14 +33,17 @@ func (e *Engine) Commit(ctx context.Context, d *Decision) error {
 
 // committed is told the counters' values after d's request was counted.
 // A quota the request used up is logged, once, by the instance whose
-// request did it.
+// request did it: usage before the request is worked out from the new
+// value, not from what Check read, so of several concurrent requests
+// only the one whose increment crossed the limit logs it.
 func (e *Engine) committed(d *Decision, after []int64) {
 	for i, c := range d.Checks {
 		if i >= len(after) {
 			return
 		}
 		// Usage in other windows of a rolling period counts too.
-		now, before := c.Used-c.counts[len(c.counts)-1]+after[i], c.Used
+		now := c.Used - c.counts[len(c.counts)-1] + after[i]
+		before := now - d.Cost
 		if before < c.Limit && now >= c.Limit {
 			e.log.Printf("quota: client %s (tier %s) has used its %s quota%s of %d; it resets %s",
 				d.Client.ID, d.Client.Tier, c.Period, scopeSuffix(c.Scope), c.Limit, c.Reset.UTC().Format(time.RFC3339))
