@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync/atomic"
 	"time"
@@ -145,3 +146,68 @@ func (fs *FallbackStore) Close() error {
 	}
 	return secondaryErr
 }
+
+// countersOf returns s's quota counters, if it keeps any.
+func (fs *FallbackStore) countersOf(s Store) (Counters, bool) {
+	c, ok := s.(Counters)
+	return c, ok
+}
+
+// AddCounters implements Counters. Like every other operation, it goes
+// to the primary while that's healthy and falls back to the in-memory
+// secondary when the primary fails, so an outage costs quota accuracy
+// (each instance counts on its own until Redis is back), not requests.
+func (fs *FallbackStore) AddCounters(ctx context.Context, keys []string, n int64, expireAt []time.Time) ([]int64, error) {
+	if fs.healthy.Load() {
+		if c, ok := fs.countersOf(fs.primary); ok {
+			v, err := c.AddCounters(ctx, keys, n, expireAt)
+			if err == nil {
+				return v, nil
+			}
+			fs.markUnhealthy(err)
+		}
+	}
+	c, ok := fs.countersOf(fs.secondary)
+	if !ok {
+		return nil, errNoCounters
+	}
+	return c.AddCounters(ctx, keys, n, expireAt)
+}
+
+// LoadCounters implements Counters.
+func (fs *FallbackStore) LoadCounters(ctx context.Context, keys []string) ([]int64, error) {
+	if fs.healthy.Load() {
+		if c, ok := fs.countersOf(fs.primary); ok {
+			v, err := c.LoadCounters(ctx, keys)
+			if err == nil {
+				return v, nil
+			}
+			fs.markUnhealthy(err)
+		}
+	}
+	c, ok := fs.countersOf(fs.secondary)
+	if !ok {
+		return nil, errNoCounters
+	}
+	return c.LoadCounters(ctx, keys)
+}
+
+// ScanKeys implements Counters, on whichever backend is in use.
+func (fs *FallbackStore) ScanKeys(ctx context.Context, prefix string) ([]string, error) {
+	if fs.healthy.Load() {
+		if c, ok := fs.countersOf(fs.primary); ok {
+			v, err := c.ScanKeys(ctx, prefix)
+			if err == nil {
+				return v, nil
+			}
+			fs.markUnhealthy(err)
+		}
+	}
+	c, ok := fs.countersOf(fs.secondary)
+	if !ok {
+		return nil, errNoCounters
+	}
+	return c.ScanKeys(ctx, prefix)
+}
+
+var errNoCounters = errors.New("store: backend keeps no quota counters")
