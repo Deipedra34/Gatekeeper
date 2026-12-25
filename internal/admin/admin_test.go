@@ -192,6 +192,7 @@ func (h *harness) auditRecords() []map[string]any {
 		require.NoError(h.t, json.Unmarshal(sc.Bytes(), &rec), sc.Text())
 		out = append(out, rec)
 	}
+	require.NoError(h.t, sc.Err())
 	return out
 }
 
