@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -173,4 +174,57 @@ func decodeInt64(b []byte) int64 {
 	}
 	return int64(b[0])<<56 | int64(b[1])<<48 | int64(b[2])<<40 | int64(b[3])<<32 |
 		int64(b[4])<<24 | int64(b[5])<<16 | int64(b[6])<<8 | int64(b[7])
+}
+
+// AddCounters implements Counters.
+func (s *MemoryStore) AddCounters(_ context.Context, keys []string, n int64, expireAt []time.Time) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	out := make([]int64, len(keys))
+	for i, key := range keys {
+		e, ok := s.data[key]
+		if !ok || e.expired(now) {
+			e = entry{value: encodeInt64(0)}
+			if i < len(expireAt) {
+				e.expiresAt = expireAt[i]
+			}
+		}
+		next := decodeInt64(e.value) + n
+		e.value = encodeInt64(next)
+		s.data[key] = e
+		out[i] = next
+	}
+	return out, nil
+}
+
+// LoadCounters implements Counters.
+func (s *MemoryStore) LoadCounters(_ context.Context, keys []string) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	out := make([]int64, len(keys))
+	for i, key := range keys {
+		if e, ok := s.data[key]; ok && !e.expired(now) {
+			out[i] = DecodeCounter(e.value)
+		}
+	}
+	return out, nil
+}
+
+// ScanKeys implements Counters.
+func (s *MemoryStore) ScanKeys(_ context.Context, prefix string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	var out []string
+	for k, e := range s.data {
+		if strings.HasPrefix(k, prefix) && !e.expired(now) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
 }
