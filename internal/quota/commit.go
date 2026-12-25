@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"strconv"
 	"time"
 )
 
@@ -47,6 +48,12 @@ func (e *Engine) committed(d *Decision, after []int64) {
 		// Usage in other windows of a rolling period counts too.
 		now := c.Used - c.counts[len(c.counts)-1] + after[i]
 		before := now - d.Cost
+		if e.metrics != nil {
+			for _, t := range e.crossed(c, before, now) {
+				e.metrics.QuotaSoftLimitWarnings.WithLabelValues(d.Client.Tier, d.Route, c.Period,
+					strconv.FormatFloat(t, 'f', -1, 64)).Inc()
+			}
+		}
 		if before < c.Limit && now >= c.Limit {
 			e.log.Printf("quota: client %s (tier %s) has used its %s quota%s of %d; it resets %s",
 				d.Client.ID, d.Client.Tier, c.Period, scopeSuffix(c.Scope), c.Limit, c.Reset.UTC().Format(time.RFC3339))

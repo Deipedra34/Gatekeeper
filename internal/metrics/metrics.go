@@ -338,6 +338,16 @@ type Metrics struct {
 	QuotaExceeded *prometheus.CounterVec
 	QuotaConsumed *prometheus.CounterVec
 
+	// QuotaSoftLimitWarnings counts soft limits crossed, by tier, route,
+	// period, and threshold (a percentage): once per client per crossing,
+	// by the request whose increment crossed it, on whichever instance.
+	QuotaSoftLimitWarnings *prometheus.CounterVec
+
+	// QuotaStoreErrors counts quota store failures, by operation (check
+	// or commit) and what was done about it (allowed, refused, or
+	// uncounted).
+	QuotaStoreErrors *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -986,6 +996,14 @@ func New() *Metrics {
 			Name: "gatekeeper_quota_consumed_units_total",
 			Help: "Total quota units used by requests that counted toward a quota, by tier and route.",
 		}, []string{"tier", "route"}),
+		QuotaSoftLimitWarnings: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_quota_soft_limit_warnings_total",
+			Help: "Total number of quota soft limits crossed, by tier, route, period, and threshold percentage.",
+		}, []string{"tier", "route", "period", "threshold"}),
+		QuotaStoreErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_quota_store_errors_total",
+			Help: "Total number of quota store failures, by operation (check, commit) and outcome (allowed, refused, uncounted).",
+		}, []string{"operation", "outcome"}),
 		backends: newBackendCollector(),
 		certExpiry: &certExpiryCollector{
 			desc: prometheus.NewDesc("gatekeeper_tls_certificate_expiry_seconds",
@@ -1074,6 +1092,8 @@ func New() *Metrics {
 		m.DiscoveryReconnects,
 		m.QuotaExceeded,
 		m.QuotaConsumed,
+		m.QuotaSoftLimitWarnings,
+		m.QuotaStoreErrors,
 	)
 
 	return m
