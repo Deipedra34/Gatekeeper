@@ -27,10 +27,16 @@ type Window struct {
 type Period struct {
 	name string
 	loc  *time.Location
+
+	// bucket and buckets are set on a rolling period: its windows are
+	// the last buckets buckets of bucket each, counted from the Unix
+	// epoch.
+	bucket  time.Duration
+	buckets int
 }
 
 // NewPeriod returns the period called name (one of config.QuotaPeriods).
-// Periods follow loc.
+// Calendar periods follow loc; rolling ones don't depend on it.
 func NewPeriod(name string, loc *time.Location) (Period, error) {
 	if loc == nil {
 		loc = time.UTC
@@ -38,6 +44,10 @@ func NewPeriod(name string, loc *time.Location) (Period, error) {
 	p := Period{name: name, loc: loc}
 	switch name {
 	case config.QuotaHourly, config.QuotaDaily, config.QuotaMonthly:
+	case config.QuotaRolling24h:
+		p.bucket, p.buckets = time.Hour, 24
+	case config.QuotaRolling30d:
+		p.bucket, p.buckets = 24*time.Hour, 30
 	default:
 		return Period{}, fmt.Errorf("quota: unknown period %q", name)
 	}
@@ -47,10 +57,16 @@ func NewPeriod(name string, loc *time.Location) (Period, error) {
 // Name is the period's config name, e.g. "monthly".
 func (p Period) Name() string { return p.name }
 
+// Rolling reports whether p is a rolling period.
+func (p Period) Rolling() bool { return p.buckets > 0 }
+
 // Windows returns the windows whose counters make up p's usage at t,
 // oldest first; requests made at t are counted in the last one. A
-// calendar period has one window.
+// calendar period has one window, a rolling period one per bucket.
 func (p Period) Windows(t time.Time) []Window {
+	if p.Rolling() {
+		return p.rollingWindows(t)
+	}
 	return []Window{p.calendarWindow(t)}
 }
 
@@ -88,5 +104,8 @@ func (p Period) calendarWindow(t time.Time) Window {
 // the end of the window, for a calendar period. counts are the windows'
 // usage, in Windows' order, and limit the period's limit.
 func (p Period) Reset(t time.Time, counts []int64, limit, cost int64) time.Time {
+	if p.Rolling() {
+		return p.rollingReset(t, counts, limit, cost)
+	}
 	return p.calendarWindow(t).End
 }
