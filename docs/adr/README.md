@@ -20,3 +20,4 @@ format: Title, Status, Context, Decision, Consequences.
 15. [Response compression: in the router, outside the cache, gzip and brotli at moderate levels](0015-response-compression.md)
 16. [Request mirroring: fire-and-forget after the response, credentials stripped by default](0016-request-mirroring.md)
 17. [Service discovery: background sources, diffed swaps, slow start, and refusing empty results](0017-service-discovery.md)
+18. [Usage quotas: counters in the shared store, calendar-aligned periods, and fail-open by default](0018-usage-quotas.md)

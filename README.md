@@ -2944,6 +2944,7 @@ A quota caps the **total** number of requests a client may make per
 period: `hourly`, `daily`, or `monthly` (calendar periods), or
 `rolling_24h` and `rolling_30d`. It's off by default, and routes and tiers
 it doesn't name behave exactly as before: no store access, no headers.
+See [ADR 18](docs/adr/0018-usage-quotas.md) for the design.
 
 A client's quota tier is its rate-limit tier (from `rate_limit.clients`,
 a JWT tier claim, a certificate mapping, or introspection). The client is
