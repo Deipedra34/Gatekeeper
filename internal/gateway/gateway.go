@@ -28,6 +28,7 @@ import (
 	"gatekeeper/internal/middleware"
 	"gatekeeper/internal/mirror"
 	"gatekeeper/internal/proxy"
+	"gatekeeper/internal/quota"
 	"gatekeeper/internal/ratelimiter"
 	"gatekeeper/internal/ratelimiter/store"
 	"gatekeeper/internal/split"
@@ -127,6 +128,11 @@ type Gateway struct {
 
 	retiringMu sync.Mutex
 	retiring   map[*tracing.Provider]*time.Timer
+
+	// quota is the live quota engine; nil with quotas off. quotaLog rate
+	// limits its log lines and outlives reloads.
+	quota    atomic.Pointer[quota.Engine]
+	quotaLog *accesscontrol.LogThrottle
 }
 
 // Option customises a Gateway.
@@ -167,6 +173,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		validationLog:   accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 		validationStats: validation.NewStatsRegistry(),
 		authLog:         accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
+		quotaLog:        accesscontrol.NewLogThrottle(logger, accessLogInterval, accessLogBurst),
 
 		introspectionStats: introspection.NewStats(),
 		mirrors:            mirror.NewHub(logger),
@@ -185,6 +192,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		m.SetFaultSource(g.faultRoutes)
 		m.SetIntrospectionBreakerSource(g.introspectionBreakerState)
 		m.SetMirrorSource(g.mirrors.States)
+		m.SetQuotaHotSource(g.quotaHot)
 	}
 	for _, opt := range opts {
 		opt(g)
@@ -214,6 +222,7 @@ func (g *Gateway) install(cfg *config.Config, b *built, tp *tracing.Provider) {
 	g.splits.Commit(b.router.SplitRoutes())
 	g.configureFaults(cfg)
 	g.tracer.Store(tp)
+	g.quota.Store(b.quota)
 	now := time.Now()
 	g.loadedAt.Store(&now)
 }
@@ -417,7 +426,12 @@ func (g *Gateway) retire(p *tracing.Provider) {
 // then built to share its unchanged backends and isn't live until
 // Activate. On error, nothing live has been touched.
 func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Router) (*built, error) {
+	quotas, err := g.buildQuota(cfg)
+	if err != nil {
+		return nil, err
+	}
 	opts := []proxy.Option{
+		proxy.WithQuota(quotas),
 		proxy.WithWebSocketHub(g.wsHub), proxy.WithGRPCHub(g.grpcHub), proxy.WithBackendRegistry(g.backends), proxy.WithTransformConfig(cfg.Transform),
 		proxy.WithSplitRegistry(g.splits), proxy.WithAPIKeyHeader(cfg.Auth.Header),
 		proxy.WithFaultRegistry(g.faults), proxy.WithMetricsPath(cfg.Metrics.Path),
@@ -481,6 +495,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	g.logValidation(router.Validators())
 	g.logMirrors(cfg)
 	g.logDiscovery(cfg)
+	g.logQuotas(cfg)
 
 	mws := []middleware.Middleware{
 		// Outermost but for tracing, so every refusal of a gRPC call —
@@ -510,7 +525,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	// Outermost, so the server span covers the whole request and every
 	// stage below can start its span from it. A no-op when disabled.
 	h = tp.Handler(h, router.RouteLabelFor)
-	return &built{handler: h, router: router, limiters: limiters, access: access, introspector: intro}, nil
+	return &built{handler: h, router: router, limiters: limiters, access: access, introspector: intro, quota: quotas}, nil
 }
 
 // built is everything build derives from one config.
@@ -520,6 +535,7 @@ type built struct {
 	limiters     map[string]ratelimiter.Limiter
 	access       *accesscontrol.Controller
 	introspector *introspector
+	quota        *quota.Engine
 }
 
 func routesAcceptJWT(routes []config.Route) bool {
