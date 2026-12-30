@@ -95,6 +95,8 @@ func (r *Router) splitClient(req *http.Request) split.Client {
 	}
 	if id, ok := middleware.IdentityFrom(ctx); ok {
 		switch id.Method {
+		case config.AuthModeAPIKey:
+			c.KeyOwner = id.Client
 		case config.AuthModeJWT:
 			c.JWTSubject = id.Client
 		case config.AuthModeMTLS:

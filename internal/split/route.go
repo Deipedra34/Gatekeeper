@@ -33,6 +33,10 @@ type Client struct {
 	IP string
 	// APIKey is the raw API key the request carried.
 	APIKey string
+	// KeyOwner is who that key belongs to when it's a managed one. It
+	// stands in for the key in sticky assignment, so rotating a key
+	// doesn't move its client to another variant.
+	KeyOwner string
 	// JWTSubject is the client id claim of a verified JWT.
 	JWTSubject string
 	// CertID is the identity of a verified client certificate.
@@ -392,6 +396,9 @@ func (r *Route) decide(i int, source string) Decision {
 func (r *Route) identity(c Client) string {
 	switch r.cfg.Sticky.By {
 	case config.StickyAPIKey:
+		if c.KeyOwner != "" {
+			return "owner:" + c.KeyOwner
+		}
 		if c.APIKey != "" {
 			return "key:" + c.APIKey
 		}
