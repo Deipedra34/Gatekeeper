@@ -438,7 +438,8 @@ func (o QuotaOverride) identity(where string) (string, error) {
 }
 
 // ValidQuotaClient reports whether s names a client the way quotas do:
-// "key:<12 hex>" for an API key, "jwt:<id>", "mtls:<id>", or
+// "key:<12 hex>" for an API key, "owner:<owner>" for managed ones,
+// "jwt:<id>", "mtls:<id>", or
 // "introspection:<id>" for an authenticated identity, or an IP address.
 func ValidQuotaClient(s string) bool {
 	if fp, ok := strings.CutPrefix(s, "key:"); ok {
@@ -452,7 +453,7 @@ func ValidQuotaClient(s string) bool {
 		}
 		return true
 	}
-	for _, p := range []string{"jwt:", "mtls:", "introspection:"} {
+	for _, p := range []string{"owner:", "jwt:", "mtls:", "introspection:"} {
 		if rest, ok := strings.CutPrefix(s, p); ok {
 			return rest != ""
 		}

@@ -13,8 +13,9 @@ import (
 type Client struct {
 	// ID names the client in counters and the admin API, never with a
 	// secret in it: "jwt:<id>", "mtls:<id>", or "introspection:<id>" for
-	// a client the auth middleware identified, "key:<fingerprint>" for a
-	// valid API key, and otherwise the client's IP address.
+	// a client the auth middleware identified, "owner:<owner>" for a
+	// managed API key, "key:<fingerprint>" for a valid one from the
+	// config, and otherwise the client's IP address.
 	ID string
 	// Tier is the rate-limit tier the request was checked against.
 	Tier string
@@ -34,11 +35,11 @@ func Identify(r *http.Request, apiKeyHeader string) Client {
 		c.Tier = info.Tier
 	}
 	if id, ok := middleware.IdentityFrom(r.Context()); ok {
-		switch {
-		case id.Client != "" && (id.Method == config.AuthModeJWT || id.Method == config.AuthModeMTLS || id.Method == config.AuthModeIntrospection):
-			c.ID = id.Method + ":" + id.Client
+		if named, ok := id.ClientID(); ok {
+			c.ID = named
 			return c
-		case id.Method == config.AuthModeAPIKey:
+		}
+		if id.Method == config.AuthModeAPIKey {
 			if key := r.Header.Get(apiKeyHeader); key != "" {
 				c.ID = middleware.APIKeyFingerprint(key)
 				return c
