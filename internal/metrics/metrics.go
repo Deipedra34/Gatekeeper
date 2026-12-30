@@ -361,6 +361,9 @@ type Metrics struct {
 	// say) this instance noticed and dropped its cache.
 	ManagedKeyPropagation prometheus.Histogram
 
+	// ManagedKeyRotations counts secrets rotated through this instance.
+	ManagedKeyRotations prometheus.Counter
+
 	backends *backendCollector
 }
 
@@ -1030,6 +1033,10 @@ func New() *Metrics {
 			Help:    "Time from a managed API key change, such as a revocation, to this instance dropping its cached keys.",
 			Buckets: []float64{.05, .1, .25, .5, 1, 1.5, 2, 3, 5, 10, 30},
 		}),
+		ManagedKeyRotations: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gatekeeper_managed_key_rotations_total",
+			Help: "Total number of managed API key secrets rotated through this instance.",
+		}),
 		quotaHot: &quotaHotCollector{desc: prometheus.NewDesc("gatekeeper_quota_clients_above_threshold",
 			"Number of clients that have used at least 80% of a calendar quota period in its current window, by tier, group (\"-\" for the account-wide quota), and period.",
 			[]string{"tier", "group", "period"}, nil)},
@@ -1127,6 +1134,7 @@ func New() *Metrics {
 		m.ManagedKeyAuthSuccesses,
 		m.ManagedKeyAuthFailures,
 		m.ManagedKeyPropagation,
+		m.ManagedKeyRotations,
 	)
 
 	return m

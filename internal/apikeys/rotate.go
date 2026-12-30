@@ -38,5 +38,8 @@ func (s *Service) Rotate(ctx context.Context, id string, grace *time.Duration) (
 	if err != nil {
 		return nil, "", err
 	}
+	if s.metrics != nil {
+		s.metrics.ManagedKeyRotations.Inc()
+	}
 	return k, s.cfg.Prefix + "_" + id + "_" + secret, nil
 }
