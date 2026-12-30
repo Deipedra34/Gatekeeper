@@ -20,6 +20,9 @@
 // listener (127.0.0.1:9090 by default); its POST /admin/v1/reload does
 // exactly what SIGHUP does.
 //
+// `gatekeeper keys` manages API keys instead of starting a gateway; see
+// package keyscli.
+//
 // On SIGINT/SIGTERM the server stops accepting connections, sends every
 // HTTP/2 connection a GOAWAY, finishes in-flight requests, closes
 // proxied WebSocket connections with a Close frame, and ends gRPC
@@ -43,6 +46,7 @@ import (
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/dashboard"
 	"gatekeeper/internal/gateway"
+	"gatekeeper/internal/keyscli"
 	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/ratelimiter/store"
 	"gatekeeper/internal/server"
@@ -54,6 +58,10 @@ import (
 const redisHealthCheckInterval = 5 * time.Second
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "keys" {
+		os.Exit(keyscli.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	configPath := flag.String("config", "configs/config.yaml", "path to YAML config file")
 	enableDashboard := flag.Bool("dashboard", false, "serve an interactive HTML dashboard at /_dashboard for local testing/demos")
 	showVersion := flag.Bool("version", false, "print version, commit, build date and Go version, then exit")
