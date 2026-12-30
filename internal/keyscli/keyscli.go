@@ -23,6 +23,7 @@ const usage = `Usage: gatekeeper keys <command> [flags]
 
 Commands:
   create    create a key and print it, once
+  list      list keys, never their secrets
 
 The admin API's token is read from ` + AdminTokenEnv + `.
 Run "gatekeeper keys <command> -h" for a command's flags.
@@ -32,6 +33,7 @@ type command func(args []string, out, errOut io.Writer) error
 
 var commands = map[string]command{
 	"create": create,
+	"list":   listKeys,
 }
 
 // Run runs `gatekeeper keys args...` and returns its exit code.
