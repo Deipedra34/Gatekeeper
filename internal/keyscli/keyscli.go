@@ -25,6 +25,7 @@ Commands:
   create    create a key and print it, once
   list      list keys, never their secrets
   revoke    revoke a key for good
+  rotate    give a key a new secret and print it, once
 
 The admin API's token is read from ` + AdminTokenEnv + `.
 Run "gatekeeper keys <command> -h" for a command's flags.
@@ -36,6 +37,7 @@ var commands = map[string]command{
 	"create": create,
 	"list":   listKeys,
 	"revoke": revoke,
+	"rotate": rotate,
 }
 
 // Run runs `gatekeeper keys args...` and returns its exit code.
