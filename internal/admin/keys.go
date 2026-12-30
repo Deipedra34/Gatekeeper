@@ -3,6 +3,7 @@ package admin
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"gatekeeper/internal/apikeys"
@@ -69,4 +70,45 @@ func adminIdentity(w http.ResponseWriter) string {
 		return rec.identity
 	}
 	return ""
+}
+
+const (
+	defaultKeyPage = 100
+	maxKeyPage     = 1000
+)
+
+// listKeys serves GET /admin/v1/keys: a page of keys in id order (limit,
+// default 100, at most 1000; cursor, the previous page's next_cursor),
+// filtered by owner, tier, and status.
+func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
+	ks, ok := s.keyService(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	f := apikeys.Filter{Owner: q.Get("owner"), Tier: q.Get("tier"), Status: q.Get("status"), After: q.Get("cursor"), Limit: defaultKeyPage}
+	switch f.Status {
+	case "", apikeys.StatusActive, apikeys.StatusDisabled, apikeys.StatusRevoked, apikeys.StatusExpired:
+	default:
+		writeError(w, http.StatusBadRequest, codeBadRequest, "status must be active, disabled, revoked, or expired")
+		return
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > maxKeyPage {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "limit must be between 1 and "+strconv.Itoa(maxKeyPage))
+			return
+		}
+		f.Limit = n
+	}
+	if f.After != "" && !apikeys.ValidID(f.After) {
+		writeError(w, http.StatusBadRequest, codeBadRequest, "cursor is not one this endpoint returned")
+		return
+	}
+	p, err := ks.List(r.Context(), f)
+	if err != nil {
+		writeKeyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": p.Keys, "total": p.Total, "next_cursor": p.Next})
 }
