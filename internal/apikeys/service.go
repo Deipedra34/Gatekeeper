@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,8 @@ type Service struct {
 	used     lastUsed
 	log      *log.Logger
 	now      func() time.Time
+
+	ownerMu sync.Mutex // see checkOwnerLimit
 
 	live atomic.Pointer[config.Config] // see UseConfig
 

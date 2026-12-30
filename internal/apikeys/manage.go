@@ -54,6 +54,11 @@ func (s *Service) Create(ctx context.Context, spec Spec, by string) (*Key, strin
 	if err := checkExpiry(k.ExpiresAt, now); err != nil {
 		return nil, "", err
 	}
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if err := s.checkOwnerLimit(ctx, k.Owner, now); err != nil {
+		return nil, "", err
+	}
 	if err := s.store.Create(ctx, k); err != nil {
 		return nil, "", err
 	}
@@ -138,6 +143,34 @@ func parseCIDR(s string) (netip.Prefix, error) {
 func checkExpiry(at *time.Time, now time.Time) error {
 	if at != nil && !at.After(now) {
 		return invalid("expires_at must be in the future")
+	}
+	return nil
+}
+
+// ErrOwnerLimit says an owner has max_keys_per_owner keys already.
+var ErrOwnerLimit = errors.New("this owner already has api_keys.managed.max_keys_per_owner keys; revoke one first")
+
+// checkOwnerLimit fails when owner can't have another key. Revoked and
+// expired keys don't count; disabled ones do, since they can come back.
+// Callers hold ownerMu, which makes the limit exact on one instance; two
+// instances creating keys for one owner at the same moment can go over it
+// by one.
+func (s *Service) checkOwnerLimit(ctx context.Context, owner string, now time.Time) error {
+	if s.cfg.MaxKeysPerOwner == 0 {
+		return nil
+	}
+	keys, err := s.store.List(ctx)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for _, k := range keys {
+		if st := k.EffectiveStatus(now); k.Owner == owner && (st == StatusActive || st == StatusDisabled) {
+			n++
+		}
+	}
+	if n >= s.cfg.MaxKeysPerOwner {
+		return ErrOwnerLimit
 	}
 	return nil
 }
