@@ -357,6 +357,10 @@ type Metrics struct {
 	ManagedKeyAuthSuccesses prometheus.Counter
 	ManagedKeyAuthFailures  *prometheus.CounterVec
 
+	// ManagedKeyPropagation is how long after a key changed (a revocation,
+	// say) this instance noticed and dropped its cache.
+	ManagedKeyPropagation prometheus.Histogram
+
 	backends *backendCollector
 }
 
@@ -1021,6 +1025,11 @@ func New() *Metrics {
 			Name: "gatekeeper_managed_key_auth_failures_total",
 			Help: "Total number of API keys refused by the managed key check, by reason (unknown, revoked, disabled, expired, scope, cidr, rate_limited, unavailable).",
 		}, []string{"reason"}),
+		ManagedKeyPropagation: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "gatekeeper_managed_key_propagation_seconds",
+			Help:    "Time from a managed API key change, such as a revocation, to this instance dropping its cached keys.",
+			Buckets: []float64{.05, .1, .25, .5, 1, 1.5, 2, 3, 5, 10, 30},
+		}),
 		quotaHot: &quotaHotCollector{desc: prometheus.NewDesc("gatekeeper_quota_clients_above_threshold",
 			"Number of clients that have used at least 80% of a calendar quota period in its current window, by tier, group (\"-\" for the account-wide quota), and period.",
 			[]string{"tier", "group", "period"}, nil)},
@@ -1117,6 +1126,7 @@ func New() *Metrics {
 		m.quotaHot,
 		m.ManagedKeyAuthSuccesses,
 		m.ManagedKeyAuthFailures,
+		m.ManagedKeyPropagation,
 	)
 
 	return m

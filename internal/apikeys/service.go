@@ -31,6 +31,7 @@ type Service struct {
 	live atomic.Pointer[config.Config] // see UseConfig
 
 	seen   Version // the last version this instance saw
+	known  bool    // whether seen came from the store
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -68,6 +69,7 @@ func NewService(cfg config.ManagedKeysConfig, ks Store, m *metrics.Metrics, logg
 	if s.seen, err = ks.Version(first); err != nil {
 		logger.Printf("apikeys: WARNING: key store unavailable at start (%v); managed keys are refused until it answers", err)
 	}
+	s.known = err == nil
 	go s.run(ctx)
 	return s, nil
 }
@@ -134,11 +136,20 @@ func (s *Service) poll(ctx context.Context) {
 			s.log.Printf("apikeys: key store is back")
 		}
 	}
-	if err != nil || v.N == s.seen.N && v.At.Equal(s.seen.At) {
+	if err != nil {
 		return
 	}
-	s.seen = v
+	if v.N == s.seen.N && v.At.Equal(s.seen.At) {
+		s.known = true
+		return
+	}
 	s.verifier.Purge()
+	// Without a version to compare with, the change may be from before
+	// this instance started. Clocks that disagree can't make it negative.
+	if s.metrics != nil && s.known {
+		s.metrics.ManagedKeyPropagation.Observe(max(0, s.now().Sub(v.At).Seconds()))
+	}
+	s.seen, s.known = v, true
 }
 
 // Close stops the background work and writes last_used_at one last time.
