@@ -2,6 +2,7 @@ package apikeys
 
 import (
 	"context"
+	"strconv"
 	"time"
 )
 
@@ -19,7 +20,29 @@ func (v *Verifier) lookup(ctx context.Context, id string) (*Key, error) {
 	if ok && v.now().Sub(c.fetched) < v.cfg.CacheTTL.Duration {
 		return c.key, nil
 	}
-	return v.fetch(ctx, id)
+	return v.fetchOnce(ctx, id)
+}
+
+// lookupTimeout bounds one read of the store.
+const lookupTimeout = 2 * time.Second
+
+// fetchOnce is fetch, shared by every request waiting for the same key.
+// The read doesn't use any one request's context, so a client that goes
+// away doesn't fail the others. Reads from before and after a purge are
+// never shared.
+func (v *Verifier) fetchOnce(ctx context.Context, id string) (*Key, error) {
+	ch := v.flight.DoChan(id+"/"+strconv.FormatInt(v.gen.Load(), 10), func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lookupTimeout)
+		defer cancel()
+		return v.fetch(ctx, id)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ch:
+		k, _ := r.Val.(*Key)
+		return k, r.Err
+	}
 }
 
 // fetch reads key id from the store and caches it.

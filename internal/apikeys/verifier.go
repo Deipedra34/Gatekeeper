@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"gatekeeper/internal/config"
 )
 
@@ -60,6 +62,8 @@ type Verifier struct {
 	cache *lru[cachedKey]
 	// gen counts purges (see fetch).
 	gen atomic.Int64
+	// flight joins concurrent reads of one uncached key.
+	flight singleflight.Group
 }
 
 // NewVerifier returns a Verifier over st.
