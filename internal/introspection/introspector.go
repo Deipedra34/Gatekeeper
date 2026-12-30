@@ -183,7 +183,13 @@ func (in *Introspector) Introspect(ctx context.Context, token, source string) (O
 
 	// Only a request that would start a call spends the address's
 	// allowance; joining one already under way costs the endpoint nothing.
-	if _, joining := in.inflight.Load(key); !joining && !in.allow(ctx, source) {
+	// Marking it and looking are one step, so of requests arriving together
+	// exactly one pays.
+	_, joining := in.inflight.LoadOrStore(key, struct{}{})
+	if !joining {
+		defer in.inflight.Delete(key)
+	}
+	if !joining && !in.allow(ctx, source) {
 		in.stats.rateLimited.Add(1)
 		if in.metrics != nil {
 			in.metrics.IntrospectionRateLimited.Inc()
@@ -283,8 +289,6 @@ func (in *Introspector) stale(prev cached) *Response {
 // Any answer — "inactive" included — counts as a success for it; only
 // failing to get one counts against it.
 func (in *Introspector) ask(ctx context.Context, token, key string, prev cached) (*Response, error) {
-	in.inflight.Store(key, struct{}{})
-	defer in.inflight.Delete(key)
 	ctx = context.WithoutCancel(ctx)
 	if !in.breaker.Allow() {
 		in.stats.breakerRefused.Add(1)
