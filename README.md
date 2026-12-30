@@ -3056,6 +3056,53 @@ and `GET /admin/v1/quotas/usage?period=monthly[&format=csv&limit=&cursor=]`,
 all authenticated and audit logged. Per-client usage is only here: the
 `gatekeeper_quota_*` metrics have no client label.
 
+## Managed API keys
+
+Keys in `auth.api_keys` need a config edit and a reload to add or revoke.
+Managed keys are created, limited, rotated, and revoked at runtime through
+the [admin API](#admin-api) or the `gatekeeper keys` command, and only a
+hash of each is stored. They're off by default, and config keys keep
+working beside them. See [ADR 19](docs/adr/0019-managed-api-keys.md) for
+the design.
+
+```yaml
+api_keys:
+  managed:
+    enabled: true
+    backend: store                 # the gateway's storage.backend; or file (with file: path) for one instance
+    pepper_env: GATEKEEPER_PEPPER  # or pepper_file; at least 32 bytes, e.g. openssl rand -hex 32
+    max_keys_per_owner: 20         # 0 = no cap
+    rotation_grace: 24h
+    expiry_warning: 168h           # X-Key-Expires-Soon within a week of expiry
+    route_groups:
+      reports: ["/api/reports", "/api/exports"]
+```
+
+Use `storage.backend: redis` to share keys between instances and keep them
+across restarts. With `memory` they're lost when the gateway stops.
+**Keep the pepper safe and backed up:** without it no managed key works,
+and changing it invalidates all of them.
+
+**Format.** `gk_live_<id>_<secret>`. The 12-character id is public: the
+admin API, audit log, and traces (`auth.key_id`) name a key by it. The
+secret is 32 random bytes, stored only as an HMAC-SHA256 keyed with the
+pepper, so the full key is shown once and can't be recovered.
+
+**Which key wins.** `auth.api_keys` is checked first, then managed keys.
+A key in both acts as a config key.
+
+**Owner and tier.** A key's `tier` picks its rate limit and quota. Both
+are counted per `owner`, as `owner:<owner>` in metrics and the admin API,
+so an owner's keys share them and rotating one resets nothing. Sticky
+traffic splits by API key follow the owner too.
+
+**Answers.** An unknown, revoked, disabled, or expired key gets the same
+401 as a missing one. A good key used outside its scopes or
+`allowed_cidrs` gets a 403 that doesn't say which. An address with
+`max_failed_lookups` failures (30) within `failed_lookup_window` (1m) gets
+429 for managed keys until the window ends. gRPC clients send the key as
+`x-api-key` metadata, and WebSocket clients in the handshake.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
