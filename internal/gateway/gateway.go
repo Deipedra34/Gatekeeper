@@ -133,6 +133,10 @@ type Gateway struct {
 	// limits its log lines and outlives reloads.
 	quota    atomic.Pointer[quota.Engine]
 	quotaLog *accesscontrol.LogThrottle
+
+	// keys is managed API keys; nil with them off. It's kept across
+	// reloads that leave their settings alone.
+	keys atomic.Pointer[keyService]
 }
 
 // Option customises a Gateway.
@@ -193,6 +197,7 @@ func New(cfg *config.Config, configPath string, st store.Store, m *metrics.Metri
 		m.SetIntrospectionBreakerSource(g.introspectionBreakerState)
 		m.SetMirrorSource(g.mirrors.States)
 		m.SetQuotaHotSource(g.quotaHot)
+		m.SetManagedKeysSource(g.managedKeyStats)
 	}
 	for _, opt := range opts {
 		opt(g)
@@ -223,6 +228,7 @@ func (g *Gateway) install(cfg *config.Config, b *built, tp *tracing.Provider) {
 	g.configureFaults(cfg)
 	g.tracer.Store(tp)
 	g.quota.Store(b.quota)
+	g.installKeys(cfg, b.keys)
 	now := time.Now()
 	g.loadedAt.Store(&now)
 }
@@ -239,6 +245,9 @@ func (g *Gateway) Close() {
 	g.faults.Close()
 	if in := g.introspector.Load(); in != nil {
 		in.in.Close()
+	}
+	if s := g.Keys(); s != nil {
+		s.Close() // writes the last last_used_at batch
 	}
 }
 
@@ -462,8 +471,19 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 		router.Discard()
 		return nil, err
 	}
+	keys, freshKeys, err := g.buildKeys(cfg)
+	if err != nil {
+		router.Discard()
+		if freshIntro {
+			intro.in.Close()
+		}
+		return nil, err
+	}
 	discard := func() {
 		router.Discard()
+		if freshKeys {
+			keys.svc.Close()
+		}
 		if freshIntro {
 			intro.in.Close()
 		}
@@ -471,6 +491,10 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	authOpts := []middleware.AuthOption{middleware.WithAuthLog(g.authLog)}
 	if intro != nil {
 		authOpts = append(authOpts, middleware.WithIntrospector(intro.in))
+	}
+	if keys != nil {
+		authOpts = append(authOpts, middleware.WithManagedKeys(keys.svc, router.RouteLabelFor),
+			middleware.WithKeyExpiryWarning(cfg.APIKeys.Managed.ExpiryWarning.Duration))
 	}
 	auth, err := middleware.Auth(cfg.Auth, router.AuthModeFor, g.metrics, authOpts...)
 	if err != nil {
@@ -496,6 +520,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	g.logMirrors(cfg)
 	g.logDiscovery(cfg)
 	g.logQuotas(cfg)
+	g.logKeys(cfg, keys)
 
 	mws := []middleware.Middleware{
 		// Outermost but for tracing, so every refusal of a gRPC call —
@@ -525,7 +550,7 @@ func (g *Gateway) build(cfg *config.Config, tp *tracing.Provider, prev *proxy.Ro
 	// Outermost, so the server span covers the whole request and every
 	// stage below can start its span from it. A no-op when disabled.
 	h = tp.Handler(h, router.RouteLabelFor)
-	return &built{handler: h, router: router, limiters: limiters, access: access, introspector: intro, quota: quotas}, nil
+	return &built{handler: h, router: router, limiters: limiters, access: access, introspector: intro, quota: quotas, keys: keys}, nil
 }
 
 // built is everything build derives from one config.
@@ -536,6 +561,7 @@ type built struct {
 	access       *accesscontrol.Controller
 	introspector *introspector
 	quota        *quota.Engine
+	keys         *keyService
 }
 
 func routesAcceptJWT(routes []config.Route) bool {

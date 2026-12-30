@@ -172,5 +172,5 @@ func (s *Service) String() string {
 	if s.cfg.Backend == config.ManagedKeysFile {
 		return "file " + s.cfg.File
 	}
-	return fmt.Sprintf("store (cache %s, revocations seen within %s)", s.cfg.CacheTTL.Duration, s.cfg.PollInterval.Duration)
+	return fmt.Sprintf("the gateway's store (cache %s, revocations seen within %s)", s.cfg.CacheTTL.Duration, s.cfg.PollInterval.Duration)
 }
