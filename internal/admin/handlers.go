@@ -60,6 +60,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /admin/v1/keys/{id}", s.updateKey)
 	s.mux.HandleFunc("POST /admin/v1/keys/{id}/disable", s.keyAction((*apikeys.Service).Disable))
 	s.mux.HandleFunc("POST /admin/v1/keys/{id}/enable", s.keyAction((*apikeys.Service).Enable))
+	s.mux.HandleFunc("POST /admin/v1/keys/{id}/revoke", s.keyAction((*apikeys.Service).Revoke)) // permanent
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
