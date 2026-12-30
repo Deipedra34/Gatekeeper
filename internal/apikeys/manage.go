@@ -204,3 +204,14 @@ func (s *Service) Disable(ctx context.Context, id string) (*Key, error) {
 func (s *Service) Enable(ctx context.Context, id string) (*Key, error) {
 	return s.change(ctx, id, func(k *Key) error { k.Status = StatusActive; return nil })
 }
+
+// Revoke stops key id working for good, both its secret and one still in
+// its rotation grace period. The hashes stay, so a late use is counted as
+// revoked rather than unknown. Revoking a revoked key changes nothing.
+func (s *Service) Revoke(ctx context.Context, id string) (*Key, error) {
+	k, err := s.change(ctx, id, func(k *Key) error { k.Status = StatusRevoked; return nil })
+	if errors.Is(err, ErrRevoked) {
+		return s.store.Get(ctx, id)
+	}
+	return k, err
+}
