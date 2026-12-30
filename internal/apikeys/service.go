@@ -1,0 +1,142 @@
+package apikeys
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"gatekeeper/internal/config"
+	"gatekeeper/internal/ratelimiter/store"
+)
+
+// Service is managed keys as the gateway runs them: the store, the
+// verifier in front of it, and the background work that keeps the cache
+// honest and writes last_used_at back.
+type Service struct {
+	cfg      config.ManagedKeysConfig
+	store    Store
+	hasher   *Hasher
+	verifier *Verifier
+	used     lastUsed
+	log      *log.Logger
+	now      func() time.Time
+
+	seen   Version // the last version this instance saw
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// Open builds the key store cfg names, keeping keys in st with backend
+// store.
+func Open(cfg config.ManagedKeysConfig, st store.Store) (Store, error) {
+	if cfg.Backend == config.ManagedKeysFile {
+		return NewFileStore(cfg.File)
+	}
+	return NewKVStore(st), nil
+}
+
+// NewService loads the pepper and starts managed keys on ks. Close stops
+// it.
+func NewService(cfg config.ManagedKeysConfig, ks Store, logger *log.Logger) (*Service, error) {
+	pepper, err := LoadPepper(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	h, err := NewHasher(pepper)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Service{
+		cfg: cfg, store: ks, hasher: h, verifier: NewVerifier(cfg, ks, h), log: logger, now: time.Now,
+		cancel: cancel, done: make(chan struct{}),
+	}
+	// Where this instance starts from. If the store is down, the first
+	// poll that reaches it counts as a change, which only purges an
+	// empty cache.
+	first, stop := context.WithTimeout(ctx, lookupTimeout)
+	defer stop()
+	if s.seen, err = ks.Version(first); err != nil {
+		logger.Printf("apikeys: WARNING: key store unavailable at start (%v); managed keys are refused until it answers", err)
+	}
+	go s.run(ctx)
+	return s, nil
+}
+
+// Config returns the settings the service was built from.
+func (s *Service) Config() config.ManagedKeysConfig { return s.cfg }
+
+// Verify checks req's key and notes when it was used.
+func (s *Service) Verify(ctx context.Context, req Request) Result {
+	r := s.verifier.Verify(ctx, req)
+	if r.OK() {
+		s.used.mark(r.Key.ID, s.now())
+	}
+	return r
+}
+
+// flushTimeout bounds one write of last_used_at.
+const flushTimeout = 5 * time.Second
+
+func (s *Service) run(ctx context.Context) {
+	defer close(s.done)
+	poll := time.NewTicker(s.cfg.PollInterval.Duration)
+	defer poll.Stop()
+	flush := time.NewTicker(s.cfg.LastUsedFlushInterval.Duration)
+	defer flush.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+			s.poll(ctx)
+		case <-flush.C:
+			s.flush()
+		}
+	}
+}
+
+func (s *Service) flush() {
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	if err := s.used.flush(ctx, s.store); err != nil {
+		s.log.Printf("apikeys: writing last_used_at failed, trying again later: %v", err)
+	}
+}
+
+// poll asks the store for its version and, when that moved, drops
+// everything cached. Any instance's change moves it, so a key revoked
+// anywhere stops working here within poll_interval plus one round trip.
+func (s *Service) poll(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	v, err := s.store.Version(ctx)
+	if down := err != nil; s.verifier.down.Swap(down) != down && ctx.Err() != context.Canceled {
+		if down {
+			s.log.Printf("apikeys: WARNING: key store unavailable (%v); cached keys keep working for %s, others are refused", err, s.cfg.StaleGrace.Duration)
+		} else {
+			s.log.Printf("apikeys: key store is back")
+		}
+	}
+	if err != nil || v.N == s.seen.N && v.At.Equal(s.seen.At) {
+		return
+	}
+	s.seen = v
+	s.verifier.Purge()
+}
+
+// Close stops the background work and writes last_used_at one last time.
+func (s *Service) Close() {
+	s.cancel()
+	<-s.done
+	s.flush()
+}
+
+// String names the backend for logs.
+func (s *Service) String() string {
+	if s.cfg.Backend == config.ManagedKeysFile {
+		return "file " + s.cfg.File
+	}
+	return fmt.Sprintf("store (cache %s, revocations seen within %s)", s.cfg.CacheTTL.Duration, s.cfg.PollInterval.Duration)
+}

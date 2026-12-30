@@ -71,6 +71,9 @@ type Verifier struct {
 	failures *failureLimiter
 	// gen counts purges (see fetch).
 	gen atomic.Int64
+	// down is set while the service's polls can't reach the store. A
+	// cached key then isn't re-read, so no request waits for a timeout.
+	down atomic.Bool
 	// flight joins concurrent reads of one uncached key.
 	flight singleflight.Group
 }

@@ -24,6 +24,9 @@ func (v *Verifier) lookup(ctx context.Context, id string) (*Key, error) {
 	if ok && v.now().Sub(c.fetched) < v.cfg.CacheTTL.Duration {
 		return c.key, nil
 	}
+	if ok && v.down.Load() && v.now().Sub(c.fetched) < v.cfg.StaleGrace.Duration {
+		return c.key, nil
+	}
 	if at, ok := v.unknown.get(id); ok && v.now().Sub(at) < v.cfg.NegativeCacheTTL.Duration {
 		return nil, ErrNotFound
 	}
