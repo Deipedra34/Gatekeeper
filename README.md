@@ -3150,6 +3150,40 @@ therefore outlive its revocation by up to `stale_grace` on an instance
 that hadn't seen it. `last_used_at` is written in batches every
 `last_used_flush_interval` (30s), so it lags by that much.
 
+### The `gatekeeper keys` command
+
+It calls a running gateway's admin API, `-admin http://127.0.0.1:9090` by
+default, with the token from `GATEKEEPER_ADMIN_TOKEN`:
+
+```bash
+export GATEKEEPER_ADMIN_TOKEN=...
+gatekeeper keys create -name "ci pipeline" -owner acme -tier premium -routes /api -expires-in 720h > key.txt
+gatekeeper keys list -owner acme            # -json for scripts
+gatekeeper keys rotate 3f9c1b7e5a2d -grace 2h
+gatekeeper keys revoke 3f9c1b7e5a2d
+```
+
+`create` and `rotate` print only the key on stdout, and the rest on
+stderr.
+
+### Moving config keys over
+
+`import` stores hashes of the keys in `auth.api_keys`, with their tiers
+from `rate_limit.clients`. It writes to the key store directly, so run it
+where the config, the pepper, and the store can be reached (with the file
+backend, while the gateway is stopped). It never prints a key.
+
+```bash
+gatekeeper keys import -from-config -config configs/config.yaml -dry-run
+gatekeeper keys import -from-config -config configs/config.yaml
+```
+
+Clients keep using the keys they have. Then remove them from
+`auth.api_keys` and `rate_limit.clients` and reload: until you do, the
+config copy still works, even if you revoke the managed one. Each imported
+key gets an owner of its own, `imported-<id>`, so its rate limit and quota
+counts start afresh. Rotating one gives it the `gk_live_` format.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
