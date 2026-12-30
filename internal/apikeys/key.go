@@ -48,7 +48,8 @@ type Key struct {
 	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 	Status       string     `json:"status"`
-	// Prefix is the key's prefix, kept so it can be shown.
+	// Prefix is the key's prefix, or "" for one imported from the config
+	// file, which keeps the form it had until it's rotated.
 	Prefix string `json:"prefix"`
 
 	Hash []byte `json:"hash"`

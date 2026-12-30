@@ -96,7 +96,7 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 	if left, blocked := v.failures.blocked(req.IP, now); blocked {
 		return Result{Reason: ReasonRateLimited, RetryAfter: left}
 	}
-	prefix, id, secret, err := Parse(req.Key)
+	prefix, id, secret, err := split(req.Key)
 	if err != nil {
 		v.failures.record(req.IP, now)
 		return Result{Reason: ReasonUnknown}

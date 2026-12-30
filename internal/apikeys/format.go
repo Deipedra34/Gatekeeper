@@ -5,6 +5,7 @@ package apikeys
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
@@ -46,13 +47,23 @@ func Generate(prefix string) (full, id, secret string, err error) {
 	return prefix + "_" + id + "_" + secret, id, secret, nil
 }
 
-// NewID makes a fresh key id, for a key imported from the config file.
-func NewID() (string, error) {
-	raw := make([]byte, idBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
+// maxKeyLength bounds what's hashed for a key that isn't in the managed
+// format.
+const maxKeyLength = 512
+
+// split takes any presented key apart. One in the managed format has its
+// id in it. Any other can only be a key imported from the config file:
+// its id is the first 12 hex characters of its SHA-256, the same as its
+// fingerprint in metrics and logs, and the whole of it is the secret.
+func split(key string) (prefix, id, secret string, err error) {
+	if prefix, id, secret, err = Parse(key); err == nil {
+		return prefix, id, secret, nil
 	}
-	return hex.EncodeToString(raw), nil
+	if key == "" || len(key) > maxKeyLength {
+		return "", "", "", ErrMalformed
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "", hex.EncodeToString(sum[:idBytes]), key, nil
 }
 
 // ErrMalformed is Parse's error for a value that isn't a managed key.
