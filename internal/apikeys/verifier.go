@@ -144,5 +144,5 @@ func (v *Verifier) secretMatches(k *Key, prefix, id, secret string, now time.Tim
 		}
 	}
 	isCurrent, isPrevious := hmac.Equal(got, current), hmac.Equal(got, previous)
-	return k != nil && k.Prefix == prefix && (isCurrent || isPrevious)
+	return k != nil && (isCurrent && k.Prefix == prefix || isPrevious && k.PreviousPrefix == prefix)
 }

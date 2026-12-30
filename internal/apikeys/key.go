@@ -52,9 +52,10 @@ type Key struct {
 	Prefix string `json:"prefix"`
 
 	Hash []byte `json:"hash"`
-	// PreviousHash is the secret a rotation replaced, valid until
-	// PreviousExpiresAt.
+	// PreviousHash is the secret a rotation replaced, and PreviousPrefix
+	// the prefix it came with, valid until PreviousExpiresAt.
 	PreviousHash      []byte     `json:"previous_hash,omitempty"`
+	PreviousPrefix    string     `json:"previous_prefix,omitempty"`
 	PreviousExpiresAt *time.Time `json:"previous_expires_at,omitempty"`
 	RotatedAt         *time.Time `json:"rotated_at,omitempty"`
 }
