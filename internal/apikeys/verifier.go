@@ -19,8 +19,9 @@ type Reason string
 
 // Reasons, "" being a key that's fine.
 const (
-	ReasonUnknown     Reason = "unknown"     // malformed, no such id, or a wrong secret
-	ReasonUnavailable Reason = "unavailable" // the store is down and it isn't cached
+	ReasonUnknown     Reason = "unknown"      // malformed, no such id, or a wrong secret
+	ReasonRateLimited Reason = "rate_limited" // too many failures from its address
+	ReasonUnavailable Reason = "unavailable"  // the store is down and it isn't cached
 	ReasonRevoked     Reason = "revoked"
 	ReasonDisabled    Reason = "disabled"
 	ReasonExpired     Reason = "expired"
@@ -42,6 +43,8 @@ type Result struct {
 	// was right but it's refused for another reason. Read-only.
 	Key    *Key
 	Reason Reason
+	// RetryAfter is how long a rate-limited address has to wait.
+	RetryAfter time.Duration
 }
 
 // Forbidden reports whether the key itself is good but not for this
@@ -64,7 +67,8 @@ type Verifier struct {
 	cache *lru[cachedKey]
 	// unknown holds ids the store doesn't have, and when it said so. It's
 	// apart from cache so a flood of made-up ids can't push out real keys.
-	unknown *lru[time.Time]
+	unknown  *lru[time.Time]
+	failures *failureLimiter
 	// gen counts purges (see fetch).
 	gen atomic.Int64
 	// flight joins concurrent reads of one uncached key.
@@ -75,8 +79,9 @@ type Verifier struct {
 func NewVerifier(cfg config.ManagedKeysConfig, st Store, h *Hasher) *Verifier {
 	return &Verifier{
 		cfg: cfg, store: st, hasher: h, now: time.Now, dummy: h.Hash("", ""),
-		cache:   newLRU[cachedKey](cfg.CacheSize),
-		unknown: newLRU[time.Time](cfg.CacheSize),
+		cache:    newLRU[cachedKey](cfg.CacheSize),
+		failures: newFailureLimiter(cfg.MaxFailedLookups, cfg.FailedLookupWindow.Duration),
+		unknown:  newLRU[time.Time](cfg.CacheSize),
 	}
 }
 
@@ -85,8 +90,12 @@ func NewVerifier(cfg config.ManagedKeysConfig, st Store, h *Hasher) *Verifier {
 // the same, so neither the answer nor its timing says which it was.
 func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 	now := v.now()
+	if left, blocked := v.failures.blocked(req.IP, now); blocked {
+		return Result{Reason: ReasonRateLimited, RetryAfter: left}
+	}
 	prefix, id, secret, err := Parse(req.Key)
 	if err != nil {
+		v.failures.record(req.IP, now)
 		return Result{Reason: ReasonUnknown}
 	}
 	k, err := v.lookup(ctx, id)
@@ -95,6 +104,7 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 		return Result{Reason: ReasonUnavailable}
 	}
 	if !matches {
+		v.failures.record(req.IP, now)
 		return Result{Reason: ReasonUnknown}
 	}
 	// Only the holder of the right secret gets this far, so checking the
