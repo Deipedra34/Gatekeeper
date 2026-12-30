@@ -15,7 +15,10 @@ type Reason string
 
 // Reasons, "" being a key that's fine.
 const (
-	ReasonUnknown Reason = "unknown" // malformed, no such id, or a wrong secret
+	ReasonUnknown  Reason = "unknown" // malformed, no such id, or a wrong secret
+	ReasonRevoked  Reason = "revoked"
+	ReasonDisabled Reason = "disabled"
+	ReasonExpired  Reason = "expired"
 )
 
 // Request is a key as presented, and what it's used for.
@@ -65,6 +68,17 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 	k, err := v.lookup(ctx, id)
 	if !v.secretMatches(k, prefix, id, secret, now) {
 		return Result{Reason: ReasonUnknown}
+	}
+	// Only the holder of the right secret gets this far, so checking the
+	// status tells nobody else that the key exists.
+	switch k.EffectiveStatus(now) {
+	case StatusActive:
+	case StatusDisabled:
+		return Result{Key: k, Reason: ReasonDisabled}
+	case StatusExpired:
+		return Result{Key: k, Reason: ReasonExpired}
+	default:
+		return Result{Key: k, Reason: ReasonRevoked}
 	}
 	return Result{Key: k}
 }
