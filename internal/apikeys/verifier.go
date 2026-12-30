@@ -127,14 +127,19 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 	return Result{Key: k}
 }
 
-// secretMatches reports whether secret is k's. k is nil for an id that
-// doesn't exist, which is compared against the dummy all the same.
-func (v *Verifier) secretMatches(k *Key, prefix, id, secret string, _ time.Time) bool {
+// secretMatches reports whether secret is k's, or the one its last
+// rotation replaced, while that's still in its grace period. k is nil
+// for an id that doesn't exist. Both comparisons always happen, against
+// the dummy where there's nothing to compare with.
+func (v *Verifier) secretMatches(k *Key, prefix, id, secret string, now time.Time) bool {
 	got := v.hasher.Hash(id, secret)
-	want := v.dummy
+	current, previous := v.dummy, v.dummy
 	if k != nil {
-		want = k.Hash
+		current = k.Hash
+		if k.PreviousExpiresAt != nil && now.Before(*k.PreviousExpiresAt) {
+			previous = k.PreviousHash
+		}
 	}
-	match := hmac.Equal(got, want)
-	return k != nil && match && k.Prefix == prefix
+	isCurrent, isPrevious := hmac.Equal(got, current), hmac.Equal(got, previous)
+	return k != nil && k.Prefix == prefix && (isCurrent || isPrevious)
 }
