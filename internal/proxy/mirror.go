@@ -22,6 +22,7 @@ import (
 	"gatekeeper/internal/fault"
 	"gatekeeper/internal/grpcwire"
 	"gatekeeper/internal/lb"
+	"gatekeeper/internal/middleware"
 	"gatekeeper/internal/mirror"
 	"gatekeeper/internal/tracing"
 	"gatekeeper/internal/websocket"
@@ -68,7 +69,9 @@ type mirrorRoute struct {
 	// headers decides which forwarded headers a mirrored request gets,
 	// and maxBody is the largest request body mirrored.
 	headers mirror.HeaderPolicy
-	maxBody int64
+	// apiKeyHeader is the gateway's API key header.
+	apiKeyHeader string
+	maxBody      int64
 
 	// methods are the methods mirrored, sampler picks the share of their
 	// requests that are, and hostOverride is the mirrored requests' Host
@@ -98,9 +101,10 @@ func (r *Router) buildMirror(gen *mirror.Generation, rt config.Route, label stri
 	}
 	cfg := *rt.Mirror
 	mr := &mirrorRoute{
-		state:   gen.Route(label, cfg),
-		headers: mirror.NewHeaderPolicy(cfg.ExcludeHeaders, cfg.ForwardCredentials, r.apiKeyHeader),
-		maxBody: cfg.MaxBodyBytes,
+		state:        gen.Route(label, cfg),
+		apiKeyHeader: r.apiKeyHeader,
+		headers:      mirror.NewHeaderPolicy(cfg.ExcludeHeaders, cfg.ForwardCredentials, r.apiKeyHeader),
+		maxBody:      cfg.MaxBodyBytes,
 
 		methods:      map[string]bool{},
 		sampler:      mirror.NewSampler(cfg.EffectiveSamplePercent()),
@@ -265,6 +269,11 @@ func (mc *mirrorCall) capture(req *http.Request, body []byte) {
 		return
 	}
 	mc.snapshot = mirror.NewSnapshot(req, body, mc.route.headers)
+	// A managed key imported from the config doesn't look like one, but
+	// auth knows it is.
+	if id, ok := middleware.IdentityFrom(req.Context()); ok && id.KeyID != "" {
+		mc.snapshot.Header.Del(mc.route.apiKeyHeader)
+	}
 }
 
 // capturePrimary keeps what the comparison needs of resp, the primary

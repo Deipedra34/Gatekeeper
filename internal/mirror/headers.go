@@ -2,7 +2,10 @@ package mirror
 
 import (
 	"net/http"
+	"slices"
 	"strings"
+
+	"gatekeeper/internal/apikeys"
 )
 
 // credentialHeaders are stripped from mirrored requests unless the route
@@ -97,12 +100,19 @@ func NewHeaderPolicy(exclude []string, forwardCredentials bool, extraCredentials
 func (p HeaderPolicy) Copy(src http.Header) http.Header {
 	out := make(http.Header, len(src))
 	for name, values := range src {
-		if p.drop(name) {
+		if p.drop(name) || slices.ContainsFunc(values, holdsManagedKey) {
 			continue
 		}
 		out[name] = append([]string(nil), values...)
 	}
 	return out
+}
+
+// holdsManagedKey reports whether a header value is a managed API key,
+// bare or after a scheme such as Bearer. A shadow backend never gets one,
+// whatever the header's called and even with forward_credentials.
+func holdsManagedKey(v string) bool {
+	return slices.ContainsFunc(strings.Fields(v), apikeys.LooksManaged)
 }
 
 func (p HeaderPolicy) drop(name string) bool {
