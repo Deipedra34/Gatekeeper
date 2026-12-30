@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"gatekeeper/internal/config"
@@ -55,11 +56,18 @@ type Verifier struct {
 	// dummy stands in for the hash of a key that doesn't exist, so
 	// refusing one takes the same work as refusing a wrong secret.
 	dummy []byte
+
+	cache *lru[cachedKey]
+	// gen counts purges (see fetch).
+	gen atomic.Int64
 }
 
 // NewVerifier returns a Verifier over st.
 func NewVerifier(cfg config.ManagedKeysConfig, st Store, h *Hasher) *Verifier {
-	return &Verifier{cfg: cfg, store: st, hasher: h, now: time.Now, dummy: h.Hash("", "")}
+	return &Verifier{
+		cfg: cfg, store: st, hasher: h, now: time.Now, dummy: h.Hash("", ""),
+		cache: newLRU[cachedKey](cfg.CacheSize),
+	}
 }
 
 // Verify checks req's key: by id, then its secret in constant time. An
