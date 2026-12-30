@@ -57,6 +57,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /admin/v1/quotas/{client}/override", s.overrideQuota)
 
 	s.mux.HandleFunc("POST /admin/v1/keys", s.createKey)
+	s.mux.HandleFunc("PATCH /admin/v1/keys/{id}", s.updateKey)
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {

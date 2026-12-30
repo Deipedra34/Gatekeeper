@@ -131,3 +131,14 @@ func (s *Server) keyAction(op func(*apikeys.Service, context.Context, string) (*
 		writeJSON(w, http.StatusOK, k.Public(time.Now()))
 	}
 }
+
+// updateKey serves PATCH /admin/v1/keys/{id}.
+func (s *Server) updateKey(w http.ResponseWriter, r *http.Request) {
+	var p apikeys.Patch
+	if !decodeBody(w, r, &p) {
+		return
+	}
+	s.keyAction(func(ks *apikeys.Service, ctx context.Context, id string) (*apikeys.Key, error) {
+		return ks.Update(ctx, id, p)
+	})(w, r)
+}
