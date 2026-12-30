@@ -729,6 +729,175 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/TooManyAuthFailures" }
 
+  /admin/v1/keys:
+    get:
+      tags: [read]
+      summary: List managed API keys, never their secrets
+      operationId: listKeys
+      parameters:
+        - { name: owner, in: query, schema: { type: string } }
+        - { name: tier, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/ManagedKeyStatus" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: cursor, in: query, description: The previous page's next_cursor., schema: { type: string } }
+      responses:
+        "200":
+          description: A page of keys, in id order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys, total, next_cursor]
+                properties:
+                  keys: { type: array, items: { $ref: "#/components/schemas/ManagedKey" } }
+                  total: { type: integer, description: Matching keys on all pages }
+                  next_cursor: { type: string, description: Empty on the last page }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/StoreError" }
+    post:
+      tags: [actions]
+      summary: Create a managed API key
+      description: The answer holds the full key. It is never shown again.
+      operationId: createKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, owner]
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 100 }
+                description: { type: string, maxLength: 500 }
+                owner: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$" }
+                tier: { type: string, default: default }
+                scopes: { $ref: "#/components/schemas/ManagedKeyScopes" }
+                allowed_cidrs: { type: array, items: { type: string } }
+                expires_at: { type: [string, "null"], format: date-time }
+      responses:
+        "201":
+          description: The new key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssuedKey" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The owner already has max_keys_per_owner keys
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "502": { $ref: "#/components/responses/StoreError" }
+
+  /admin/v1/keys/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/KeyID" }
+    get:
+      tags: [read]
+      summary: One managed API key
+      operationId: getKey
+      responses: &keyResponses
+        "200":
+          description: The key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ManagedKey" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The key is revoked, or the owner is at max_keys_per_owner
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "502": { $ref: "#/components/responses/StoreError" }
+    patch:
+      tags: [actions]
+      summary: Change a key's settings
+      description: Fields left out stay as they are. A null expires_at removes the expiry.
+      operationId: updateKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 100 }
+                description: { type: string, maxLength: 500 }
+                tier: { type: string }
+                scopes: { $ref: "#/components/schemas/ManagedKeyScopes" }
+                allowed_cidrs: { type: array, items: { type: string } }
+                expires_at: { type: [string, "null"], format: date-time }
+      responses: *keyResponses
+
+  /admin/v1/keys/{id}/disable:
+    parameters:
+      - { $ref: "#/components/parameters/KeyID" }
+    post:
+      tags: [actions]
+      summary: Stop a key working until it's enabled again
+      operationId: disableKey
+      responses: *keyResponses
+
+  /admin/v1/keys/{id}/enable:
+    parameters:
+      - { $ref: "#/components/parameters/KeyID" }
+    post:
+      tags: [actions]
+      summary: Make a disabled key work again
+      operationId: enableKey
+      responses: *keyResponses
+
+  /admin/v1/keys/{id}/revoke:
+    parameters:
+      - { $ref: "#/components/parameters/KeyID" }
+    post:
+      tags: [actions]
+      summary: Revoke a key for good
+      operationId: revokeKey
+      responses: *keyResponses
+
+  /admin/v1/keys/{id}/rotate:
+    parameters:
+      - { $ref: "#/components/parameters/KeyID" }
+    post:
+      tags: [actions]
+      summary: Give a key a new secret
+      description: The answer holds the new full key. It is never shown again.
+      operationId: rotateKey
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                grace_period:
+                  type: string
+                  description: How long the old secret keeps working, at most 720h; 0s ends it now. Defaults to rotation_grace.
+                  example: 2h
+      responses:
+        "200":
+          description: The key with its new secret
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssuedKey" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The key is revoked
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "502": { $ref: "#/components/responses/StoreError" }
+
 components:
   securitySchemes:
     bearerToken:
@@ -742,6 +911,12 @@ components:
         with a CN in admin.mtls.allowed_cns when that list is set.
 
   parameters:
+    KeyID:
+      name: id
+      in: path
+      required: true
+      description: A managed key's id, the 12 hex characters in the middle of it. Never the full key.
+      schema: { type: string, pattern: "^[0-9a-f]{12}$" }
     DryRun:
       name: dry_run
       in: query
@@ -753,7 +928,8 @@ components:
       required: true
       description: |
         The client as named in /metrics: an API key by its fingerprint
-        "key:<12 hex>" (a raw key is rejected), "jwt:<id>", "mtls:<identity>",
+        "key:<12 hex>" (a raw key is rejected), "owner:<owner>" for
+        managed keys, "jwt:<id>", "mtls:<identity>",
         or the IP / header value for ip and header scopes.
       schema: { type: string }
       example: "key:9f8cfdb17116"
@@ -823,6 +999,44 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
 
   schemas:
+    ManagedKeyStatus:
+      type: string
+      enum: [active, disabled, revoked, expired]
+    ManagedKeyScopes:
+      type: object
+      description: Empty allows everything.
+      additionalProperties: false
+      properties:
+        routes: { type: array, items: { type: string } }
+        groups: { type: array, items: { type: string } }
+        methods: { type: array, items: { type: string } }
+    ManagedKey:
+      type: object
+      required: [id, prefix, name, owner, tier, scopes, allowed_cidrs, created_at, created_by, last_used_at, expires_at, status]
+      properties:
+        id: { type: string, pattern: "^[0-9a-f]{12}$" }
+        prefix: { type: string, description: Empty for a key imported from the config and not rotated since }
+        name: { type: string }
+        description: { type: string }
+        owner: { type: string }
+        tier: { type: string }
+        scopes: { $ref: "#/components/schemas/ManagedKeyScopes" }
+        allowed_cidrs: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
+        last_used_at: { type: [string, "null"], format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        status: { $ref: "#/components/schemas/ManagedKeyStatus" }
+        rotated_at: { type: string, format: date-time }
+        previous_secret_expires_at: { type: string, format: date-time }
+    IssuedKey:
+      allOf:
+        - { $ref: "#/components/schemas/ManagedKey" }
+        - type: object
+          required: [key, notice]
+          properties:
+            key: { type: string, description: The full key }
+            notice: { type: string }
     Error:
       type: object
       required: [error]
