@@ -3103,6 +3103,53 @@ traffic splits by API key follow the owner too.
 429 for managed keys until the window ends. gRPC clients send the key as
 `x-api-key` metadata, and WebSocket clients in the handshake.
 
+### Creating and changing keys
+
+```bash
+# Create one. "key" is in this answer and no other.
+curl -s -X POST -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/keys -d '{
+  "name": "ci pipeline", "owner": "acme", "tier": "premium",
+  "scopes": {"routes": ["/api"], "groups": ["reports"], "methods": ["GET", "POST"]},
+  "allowed_cidrs": ["203.0.113.0/24"], "expires_at": "2027-06-01T00:00:00Z"}'
+
+curl -s -H "Authorization: Bearer $ADMIN" "localhost:9090/admin/v1/keys?owner=acme&status=active&limit=50"
+curl -s -X PATCH -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/keys/$ID -d '{"tier":"default","expires_at":null}'
+curl -s -X POST -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/keys/$ID/disable   # or /enable
+curl -s -X POST -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/keys/$ID/revoke    # permanent
+```
+
+**Scopes** limit what a key may call; without any it may call every route
+that takes API keys. A request must match one of `routes` or `groups`
+(when either is set) and one of `methods` (when set). Routes are named by
+their `path_prefix` or `host`, and groups are `route_groups` from the
+config. `PATCH` replaces `scopes` and `allowed_cidrs` whole. The owner
+can't be changed.
+
+`allowed_cidrs` is checked against the connection's address, or the one
+[access control](#ip-access-control-and-auto-ban) works out from trusted
+proxies. Behind a proxy, set `trusted_proxies`, or every client looks like
+the proxy.
+
+### Rotation, revocation, and outages
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $ADMIN" localhost:9090/admin/v1/keys/$ID/rotate -d '{"grace_period":"2h"}'
+```
+
+Rotating returns a new full key with the same id. The old secret keeps
+working for `grace_period` (default `rotation_grace`, at most 30 days;
+`"0s"` ends it at once). Rotating again ends the older one immediately.
+
+A change takes effect at once on the instance that made it and on every
+other within `poll_interval` (default 1s, at most 5s) plus one store round
+trip. `gatekeeper_managed_key_propagation_seconds` measures it.
+
+While the store is down, keys read in the last `stale_grace` (5m) keep
+working and all others get 401. A key revoked just before the outage can
+therefore outlive its revocation by up to `stale_grace` on an instance
+that hadn't seen it. `last_used_at` is written in batches every
+`last_used_flush_interval` (30s), so it lags by that much.
+
 ## Setup
 
 Requires Go 1.26+ (see `go.mod`). Redis is optional, only needed if you set `storage.backend: redis`.
