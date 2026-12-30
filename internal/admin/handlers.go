@@ -316,13 +316,13 @@ type rateLimitClient struct {
 // the client's tier. Clients are named the way /metrics names them: an
 // API key by its fingerprint ("key:<12 hex>"), so a key never has to
 // appear in a URL; "jwt:<id>" or "mtls:<identity>" for token and
-// certificate clients; otherwise the IP or header value itself.
+// certificate clients; "owner:<owner>" for managed keys; otherwise the IP or header value itself.
 // ?tier= overrides the tier, which matters for JWT and certificate
 // clients whose tier comes from the credential.
 func resolveClient(cfg *config.Config, label, tierParam string) (rateLimitClient, int, string) {
 	c := rateLimitClient{label: label, key: label, tier: "default"}
 	switch {
-	case strings.HasPrefix(label, "jwt:"), strings.HasPrefix(label, "mtls:"):
+	case strings.HasPrefix(label, "jwt:"), strings.HasPrefix(label, "mtls:"), strings.HasPrefix(label, middleware.OwnerPrefix):
 	case cfg.RateLimit.Scope == "api_key":
 		if !strings.HasPrefix(label, "key:") {
 			return c, http.StatusBadRequest, "with rate_limit.scope api_key, name the client by its API key fingerprint (key:<12 hex chars>, as in /metrics), never the key itself"

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gatekeeper/internal/apikeys"
 )
 
 // auditRecord is one line of the admin audit log. It records who did
@@ -78,6 +80,18 @@ func (a *auditLog) Close() error {
 // never written to the log. Paths that matched no endpoint are cut
 // short.
 func auditPath(path string, matched bool) string {
+	if rest, ok := strings.CutPrefix(path, "/admin/v1/keys/"); ok {
+		// Only a key's id belongs here; a full key pasted in its place
+		// must not end up in the log.
+		id, action, _ := strings.Cut(rest, "/")
+		if !apikeys.ValidID(id) {
+			id = "[redacted]"
+		}
+		if action != "" && matched {
+			id += "/" + action
+		}
+		return "/admin/v1/keys/" + id
+	}
 	for _, prefix := range []string{"/admin/v1/ratelimits/", "/admin/v1/quotas/"} {
 		if p, ok := redactClientPath(path, prefix); ok {
 			return p
@@ -111,7 +125,7 @@ func safeClientLabel(s string) bool {
 	if s == "usage" {
 		return true
 	}
-	for _, p := range []string{"key:", "jwt:", "mtls:", "introspection:"} {
+	for _, p := range []string{"key:", "owner:", "jwt:", "mtls:", "introspection:"} {
 		if strings.HasPrefix(s, p) {
 			return true
 		}
