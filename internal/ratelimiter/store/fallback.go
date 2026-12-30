@@ -211,3 +211,8 @@ func (fs *FallbackStore) ScanKeys(ctx context.Context, prefix string) ([]string,
 }
 
 var errNoCounters = errors.New("store: backend keeps no quota counters")
+
+// Primary returns the store fs wraps, for data that must not be answered
+// from the in-memory fallback: a record that's only missing there because
+// the primary is down would look like one that doesn't exist.
+func (fs *FallbackStore) Primary() Store { return fs.primary }

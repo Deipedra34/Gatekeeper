@@ -23,8 +23,16 @@ const (
 	maxCASTries  = 32
 )
 
-// NewKVStore returns a Store keeping keys in st.
-func NewKVStore(st store.Store) Store { return &kvStore{st: st, now: time.Now} }
+// NewKVStore returns a Store keeping keys in st. Keys never use a
+// FallbackStore's in-memory secondary: while Redis is down it's empty, so
+// every key would look unknown, and one created there would be lost.
+// They go to the primary, whose errors say the store is unavailable.
+func NewKVStore(st store.Store) Store {
+	if f, ok := st.(interface{ Primary() store.Store }); ok {
+		st = f.Primary()
+	}
+	return &kvStore{st: st, now: time.Now}
+}
 
 func (s *kvStore) Get(ctx context.Context, id string) (*Key, error) {
 	raw, err := s.st.Load(ctx, kvKeyPrefix+id)
