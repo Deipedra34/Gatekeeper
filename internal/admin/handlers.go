@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"gatekeeper/internal/apikeys"
 	"gatekeeper/internal/cache"
 	"gatekeeper/internal/config"
 	"gatekeeper/internal/lb"
@@ -37,6 +38,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /admin/v1/quotas/usage", s.quotaUsage)
 	s.mux.HandleFunc("GET /admin/v1/quotas/{client}", s.getQuota)
 	s.mux.HandleFunc("GET /admin/v1/keys", s.listKeys)
+	s.mux.HandleFunc("GET /admin/v1/keys/{id}", s.keyAction((*apikeys.Service).Get))
 
 	s.mux.HandleFunc("POST /admin/v1/reload", s.reloadConfig)                 // dry_run
 	s.mux.HandleFunc("POST /admin/v1/cache/purge", s.purgeCache)              // destructive, dry_run

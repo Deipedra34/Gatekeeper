@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -111,4 +112,22 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"keys": p.Keys, "total": p.Total, "next_cursor": p.Next})
+}
+
+// keyAction runs op on the key the path names and answers with the key
+// as it is afterwards.
+func (s *Server) keyAction(op func(*apikeys.Service, context.Context, string) (*apikeys.Key, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ks, ok := s.keyService(w)
+		if !ok {
+			return
+		}
+		k, err := op(ks, r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeKeyError(w, err)
+			return
+		}
+		noteAuditTarget(w, "key "+k.ID)
+		writeJSON(w, http.StatusOK, k.Public(time.Now()))
+	}
 }
