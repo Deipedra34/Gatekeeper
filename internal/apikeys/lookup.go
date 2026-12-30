@@ -2,6 +2,7 @@ package apikeys
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 )
@@ -14,11 +15,16 @@ type cachedKey struct {
 }
 
 // lookup returns key id's record: from the cache while it's younger than
-// cache_ttl, otherwise from the store.
+// cache_ttl, otherwise from the store. An id the store didn't have is
+// remembered for negative_cache_ttl, so guessing the same ones over and
+// over never reaches it.
 func (v *Verifier) lookup(ctx context.Context, id string) (*Key, error) {
 	c, ok := v.cache.get(id)
 	if ok && v.now().Sub(c.fetched) < v.cfg.CacheTTL.Duration {
 		return c.key, nil
+	}
+	if at, ok := v.unknown.get(id); ok && v.now().Sub(at) < v.cfg.NegativeCacheTTL.Duration {
+		return nil, ErrNotFound
 	}
 	return v.fetchOnce(ctx, id)
 }
@@ -49,6 +55,10 @@ func (v *Verifier) fetchOnce(ctx context.Context, id string) (*Key, error) {
 func (v *Verifier) fetch(ctx context.Context, id string) (*Key, error) {
 	gen, at := v.gen.Load(), v.now()
 	k, err := v.store.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) && v.gen.Load() == gen {
+		v.cache.remove(id)
+		v.unknown.put(id, at)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -65,4 +75,5 @@ func (v *Verifier) fetch(ctx context.Context, id string) (*Key, error) {
 func (v *Verifier) Purge() {
 	v.gen.Add(1)
 	v.cache.purge()
+	v.unknown.purge()
 }

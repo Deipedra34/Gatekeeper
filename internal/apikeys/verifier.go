@@ -60,6 +60,9 @@ type Verifier struct {
 	dummy []byte
 
 	cache *lru[cachedKey]
+	// unknown holds ids the store doesn't have, and when it said so. It's
+	// apart from cache so a flood of made-up ids can't push out real keys.
+	unknown *lru[time.Time]
 	// gen counts purges (see fetch).
 	gen atomic.Int64
 	// flight joins concurrent reads of one uncached key.
@@ -70,7 +73,8 @@ type Verifier struct {
 func NewVerifier(cfg config.ManagedKeysConfig, st Store, h *Hasher) *Verifier {
 	return &Verifier{
 		cfg: cfg, store: st, hasher: h, now: time.Now, dummy: h.Hash("", ""),
-		cache: newLRU[cachedKey](cfg.CacheSize),
+		cache:   newLRU[cachedKey](cfg.CacheSize),
+		unknown: newLRU[time.Time](cfg.CacheSize),
 	}
 }
 
