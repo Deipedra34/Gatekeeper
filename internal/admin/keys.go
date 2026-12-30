@@ -142,3 +142,35 @@ func (s *Server) updateKey(w http.ResponseWriter, r *http.Request) {
 		return ks.Update(ctx, id, p)
 	})(w, r)
 }
+
+// rotateKey serves POST /admin/v1/keys/{id}/rotate. The optional body
+// {"grace_period": "1h"} overrides rotation_grace; "0s" ends the old
+// secret at once.
+func (s *Server) rotateKey(w http.ResponseWriter, r *http.Request) {
+	ks, ok := s.keyService(w)
+	if !ok {
+		return
+	}
+	var req struct {
+		GracePeriod *string `json:"grace_period"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	var grace *time.Duration
+	if req.GracePeriod != nil {
+		d, err := time.ParseDuration(*req.GracePeriod)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "grace_period must be a duration such as 1h30m")
+			return
+		}
+		grace = &d
+	}
+	k, full, err := ks.Rotate(r.Context(), r.PathValue("id"), grace)
+	if err != nil {
+		writeKeyError(w, err)
+		return
+	}
+	noteAuditTarget(w, "key "+k.ID)
+	writeJSON(w, http.StatusOK, createdKey{Key: full, PublicKey: k.Public(time.Now()), Notice: keyNotice})
+}
