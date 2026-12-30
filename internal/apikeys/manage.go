@@ -174,3 +174,33 @@ func (s *Service) checkOwnerLimit(ctx context.Context, owner string, now time.Ti
 	}
 	return nil
 }
+
+// ErrRevoked is the answer to changing a revoked key: revoking is for
+// good.
+var ErrRevoked = errors.New("this key is revoked, which is permanent; create a new one")
+
+// change applies fn to key id, unless it's revoked, and drops cached
+// records so it takes effect here at once.
+func (s *Service) change(ctx context.Context, id string, fn func(*Key) error) (*Key, error) {
+	if !ValidID(id) {
+		return nil, ErrNotFound
+	}
+	// Even after an error: the change may have gone through before it.
+	defer s.verifier.Purge()
+	return s.store.Update(ctx, id, func(k *Key) error {
+		if k.Status == StatusRevoked {
+			return ErrRevoked
+		}
+		return fn(k)
+	})
+}
+
+// Disable stops key id working until Enable.
+func (s *Service) Disable(ctx context.Context, id string) (*Key, error) {
+	return s.change(ctx, id, func(k *Key) error { k.Status = StatusDisabled; return nil })
+}
+
+// Enable makes a disabled key work again.
+func (s *Service) Enable(ctx context.Context, id string) (*Key, error) {
+	return s.change(ctx, id, func(k *Key) error { k.Status = StatusActive; return nil })
+}
