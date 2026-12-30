@@ -50,6 +50,10 @@ func Open(cfg config.ManagedKeysConfig, st store.Store) (Store, error) {
 // NewService loads the pepper and starts managed keys on ks. Close stops
 // it.
 func NewService(cfg config.ManagedKeysConfig, ks Store, m *metrics.Metrics, logger *log.Logger) (*Service, error) {
+	return newService(cfg, ks, m, logger, time.Now)
+}
+
+func newService(cfg config.ManagedKeysConfig, ks Store, m *metrics.Metrics, logger *log.Logger, now func() time.Time) (*Service, error) {
 	pepper, err := LoadPepper(&cfg)
 	if err != nil {
 		return nil, err
@@ -60,9 +64,10 @@ func NewService(cfg config.ManagedKeysConfig, ks Store, m *metrics.Metrics, logg
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		cfg: cfg, store: ks, hasher: h, verifier: NewVerifier(cfg, ks, h), metrics: m, log: logger, now: time.Now,
+		cfg: cfg, store: ks, hasher: h, verifier: NewVerifier(cfg, ks, h), metrics: m, log: logger, now: now,
 		cancel: cancel, done: make(chan struct{}),
 	}
+	s.verifier.now = now
 	// Where this instance starts from. If the store is down, the first
 	// poll that reaches it counts as a change, which only purges an
 	// empty cache.
