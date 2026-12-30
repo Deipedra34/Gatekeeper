@@ -800,3 +800,25 @@ transform:
 #     - { route: "/api/reports", methods: [POST], cost: 10 }
 #   overrides:
 #     - { jwt_subject: "partner-42", limits: { monthly: 50000 } }
+
+# Managed API keys: created, rotated, and revoked at runtime through the
+# admin API or `gatekeeper keys`, beside auth.api_keys, and stored only as
+# hashes. Off by default. See README.md's "Managed API keys" section.
+# api_keys:
+#   managed:
+#     enabled: true
+#     backend: store                 # storage.backend; or file, with file: keys.json
+#     prefix: gk_live
+#     pepper_env: GATEKEEPER_PEPPER  # or pepper_file; at least 32 bytes
+#     cache_ttl: 30s
+#     cache_size: 10000
+#     negative_cache_ttl: 30s
+#     poll_interval: 1s              # how soon other instances see a revocation; at most 5s
+#     stale_grace: 5m                # cached keys keep working this long with the store down
+#     rotation_grace: 24h            # how long a rotated key's old secret works
+#     max_keys_per_owner: 20         # 0 = no cap
+#     expiry_warning: 168h           # X-Key-Expires-Soon this long before expiry; 0 = off
+#     last_used_flush_interval: 30s
+#     max_failed_lookups: 30         # per address, then 429
+#     failed_lookup_window: 1m
+#     route_groups: { reports: ["/api"] }
