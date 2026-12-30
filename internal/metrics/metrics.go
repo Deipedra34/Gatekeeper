@@ -364,6 +364,8 @@ type Metrics struct {
 	// ManagedKeyRotations counts secrets rotated through this instance.
 	ManagedKeyRotations prometheus.Counter
 
+	managedKeys *managedKeysCollector
+
 	backends *backendCollector
 }
 
@@ -1037,6 +1039,7 @@ func New() *Metrics {
 			Name: "gatekeeper_managed_key_rotations_total",
 			Help: "Total number of managed API key secrets rotated through this instance.",
 		}),
+		managedKeys: newManagedKeysCollector(),
 		quotaHot: &quotaHotCollector{desc: prometheus.NewDesc("gatekeeper_quota_clients_above_threshold",
 			"Number of clients that have used at least 80% of a calendar quota period in its current window, by tier, group (\"-\" for the account-wide quota), and period.",
 			[]string{"tier", "group", "period"}, nil)},
@@ -1135,6 +1138,7 @@ func New() *Metrics {
 		m.ManagedKeyAuthFailures,
 		m.ManagedKeyPropagation,
 		m.ManagedKeyRotations,
+		m.managedKeys,
 	)
 
 	return m

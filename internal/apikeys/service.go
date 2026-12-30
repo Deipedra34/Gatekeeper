@@ -30,6 +30,8 @@ type Service struct {
 
 	live atomic.Pointer[config.Config] // see UseConfig
 
+	stats atomic.Pointer[metrics.ManagedKeys] // see Stats
+
 	seen   Version // the last version this instance saw
 	known  bool    // whether seen came from the store
 	cancel context.CancelFunc
@@ -102,12 +104,17 @@ func (s *Service) run(ctx context.Context) {
 	defer poll.Stop()
 	flush := time.NewTicker(s.cfg.LastUsedFlushInterval.Duration)
 	defer flush.Stop()
+	count := time.NewTicker(statsInterval)
+	defer count.Stop()
+	s.countKeys(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-poll.C:
 			s.poll(ctx)
+		case <-count.C:
+			s.countKeys(ctx)
 		case <-flush.C:
 			s.flush()
 		}
@@ -150,6 +157,7 @@ func (s *Service) poll(ctx context.Context) {
 		s.metrics.ManagedKeyPropagation.Observe(max(0, s.now().Sub(v.At).Seconds()))
 	}
 	s.seen, s.known = v, true
+	s.countKeys(ctx)
 }
 
 // Close stops the background work and writes last_used_at one last time.
