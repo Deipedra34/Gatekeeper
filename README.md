@@ -41,6 +41,7 @@ I built it as a reference implementation more than a one-off tool. All three rat
 - **Response compression.** Optional per-route gzip and brotli, negotiated from `Accept-Encoding` with q-values, with `Vary` appended, `Content-Length` dropped, and strong ETags made weak. Responses that are small, already encoded, of an incompressible type, marked `no-transform`, partial, streamed, or answers to HEAD and 304 are passed through, and so are WebSockets, gRPC, health checks, and metrics. The cache stores one uncompressed copy that serves every encoding. BREACH controls (`skip_paths`, `skip_when_authenticated`), optional inflation of gzip request bodies within a size limit, and metrics by route, algorithm, and skip reason, span attributes, a log field, and Grafana panels.
 - **Request mirroring.** Optional per-route shadowing of a sampled share of requests to other backends, fire-and-forget from a bounded worker pool after the client's response, with drops counted when the queue is full. Safe methods only unless `allow_unsafe_methods` (with a loud warning), credentials stripped unless `forward_credentials`, body size caps, mirror ID headers, and `host_override`. Rejected requests, cache hits, faults, WebSockets, gRPC, health checks, and metrics are never mirrored, and copies use no rate-limit tokens. Shadows get their own load balancer, circuit breaker, and `auto_disable` guard. Optional comparison of status, headers, and bodies (exact or JSON with `ignore_fields`) and latency, with redacted, rate-limited mismatch logs and an admin endpoint, plus metrics, a tracing span, a log field, and Grafana panels.
 - **Service discovery.** Optional per-route backends from DNS (A, AAAA, and SRV with priorities and weights, TTL-bounded), a watched YAML or JSON file, Consul (blocking queries on passing instances, ACL token from env or file only), or Kubernetes EndpointSlices (ready endpoints only, behind the `kubernetes` build tag). Lookups run in the background and are never on the request path. Changes are diffed, new instances ramp up over `slow_start`, and removed ones drain. A failing registry keeps the last known good set, and an empty result never wipes a healthy one unless `allow_empty`. Loopback, link-local, and cloud metadata addresses are refused unless explicitly allowed. Admin endpoints, metrics, a span attribute, and Grafana panels.
+- **Managed API keys.** Optional keys created, scoped, rotated with a grace period, and revoked at runtime, through the admin API or `gatekeeper keys`, beside the ones in the config. Only peppered hashes are stored (in Redis or a file) and the full key is shown once. Per-key tier, owner, route and method scopes, CIDRs, and expiry; revocations reach every instance within seconds; failed lookups are limited per address. Metrics, a span attribute, Grafana panels, and a one-time import of config keys.
 - **Graceful degradation.** If Redis goes down — at startup or mid-run — Gatekeeper falls back to in-memory limiting and logs a warning instead of taking the gateway down with it.
 
 ## Installation
@@ -3375,6 +3376,12 @@ All responses are JSON. Errors always have the same shape:
 | `GET /admin/v1/mirror/{route}/diffs` | A mirroring route's compare counts and its most recent redacted mismatches. See [Comparing responses](#comparing-responses) |
 | `GET /admin/v1/discovery` | Service discovery groups: source, last refresh and error, counters, and instances. See [Service discovery](#admin-endpoints) |
 | `POST /admin/v1/discovery/{group}/refresh` | Makes a discovery group look again now and returns its status once applied |
+| `GET /admin/v1/keys`, `GET /admin/v1/keys/{id}` | Managed API keys, never their secrets. See [Managed API keys](#managed-api-keys) |
+| `POST /admin/v1/keys` | Creates a managed key; the answer is the only one to show it |
+| `PATCH /admin/v1/keys/{id}` | Changes a key's name, description, tier, scopes, CIDRs, or expiry |
+| `POST /admin/v1/keys/{id}/disable`, `/enable` | Stops a key working, and lets it work again |
+| `POST /admin/v1/keys/{id}/rotate` | Gives a key a new secret, keeping the old one for a grace period |
+| `POST /admin/v1/keys/{id}/revoke` | **Destructive.** Revokes a key for good |
 
 `reload`, `cache/purge`, `ratelimits/{client}/reset`, `backends/{id}/drain`, `circuit-breakers/{id}/reset`, both ban endpoints, `POST routes/{route}/split`, and `POST` and `DELETE faults` accept `?dry_run=true`. A dry run reports what would happen and changes nothing. For `reload`, it validates the config file without applying it.
 
@@ -3384,6 +3391,7 @@ All responses are JSON. Errors always have the same shape:
 - **`{route}`** is the 12-character route ID shown by `GET /admin/v1/routes` (stable as long as the route's path prefix or host doesn't change), or the path prefix with its slashes escaped (`%2Fapi`) or without the leading slash (`api`).
 - **`{client}`** names a client the way `/metrics` does:
   - An API key is named by its fingerprint, `key:<12 hex>`. Get it with `printf %s "$KEY" | sha256sum | cut -c1-12`. A raw key is refused, so keys never end up in URLs or logs.
+  - Managed keys count for their owner, `owner:<owner>`.
   - JWT and certificate clients are `jwt:<id>` and `mtls:<identity>`.
   - With `ip` or `header` scope, use the IP or header value.
   - Add `?tier=<name>` to pick the tier, for clients whose tier comes from their credential.
