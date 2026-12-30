@@ -3,6 +3,7 @@ package apikeys
 import (
 	"context"
 	"crypto/hmac"
+	"errors"
 	"net/netip"
 	"sync/atomic"
 	"time"
@@ -18,12 +19,13 @@ type Reason string
 
 // Reasons, "" being a key that's fine.
 const (
-	ReasonUnknown  Reason = "unknown" // malformed, no such id, or a wrong secret
-	ReasonRevoked  Reason = "revoked"
-	ReasonDisabled Reason = "disabled"
-	ReasonExpired  Reason = "expired"
-	ReasonScope    Reason = "scope" // a route or method outside its scopes
-	ReasonCIDR     Reason = "cidr"  // an address outside its allowed_cidrs
+	ReasonUnknown     Reason = "unknown"     // malformed, no such id, or a wrong secret
+	ReasonUnavailable Reason = "unavailable" // the store is down and it isn't cached
+	ReasonRevoked     Reason = "revoked"
+	ReasonDisabled    Reason = "disabled"
+	ReasonExpired     Reason = "expired"
+	ReasonScope       Reason = "scope" // a route or method outside its scopes
+	ReasonCIDR        Reason = "cidr"  // an address outside its allowed_cidrs
 )
 
 // Request is a key as presented, and what it's used for.
@@ -88,7 +90,11 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 		return Result{Reason: ReasonUnknown}
 	}
 	k, err := v.lookup(ctx, id)
-	if !v.secretMatches(k, prefix, id, secret, now) {
+	matches := v.secretMatches(k, prefix, id, secret, now)
+	if errors.Is(err, ErrUnavailable) {
+		return Result{Reason: ReasonUnavailable}
+	}
+	if !matches {
 		return Result{Reason: ReasonUnknown}
 	}
 	// Only the holder of the right secret gets this far, so checking the

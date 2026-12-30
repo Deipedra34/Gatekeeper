@@ -3,6 +3,7 @@ package apikeys
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -26,8 +27,22 @@ func (v *Verifier) lookup(ctx context.Context, id string) (*Key, error) {
 	if at, ok := v.unknown.get(id); ok && v.now().Sub(at) < v.cfg.NegativeCacheTTL.Duration {
 		return nil, ErrNotFound
 	}
-	return v.fetchOnce(ctx, id)
+	k, err := v.fetchOnce(ctx, id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		// The store can't be reached: a key verified before keeps working
+		// for stale_grace, counted from when it was read. Any other is
+		// refused: there's no telling whether it's good.
+		if ok && v.now().Sub(c.fetched) < v.cfg.StaleGrace.Duration {
+			return c.key, nil
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return k, err
 }
+
+// ErrUnavailable is a lookup's error when the key store can't be reached
+// and the key isn't cached.
+var ErrUnavailable = errors.New("apikeys: key store unavailable")
 
 // lookupTimeout bounds one read of the store.
 const lookupTimeout = 2 * time.Second
