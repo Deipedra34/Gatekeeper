@@ -26,6 +26,7 @@ Commands:
   list      list keys, never their secrets
   revoke    revoke a key for good
   rotate    give a key a new secret and print it, once
+  import    store hashes of the config file's keys (-from-config)
 
 The admin API's token is read from ` + AdminTokenEnv + `.
 Run "gatekeeper keys <command> -h" for a command's flags.
@@ -35,6 +36,7 @@ type command func(args []string, out, errOut io.Writer) error
 
 var commands = map[string]command{
 	"create": create,
+	"import": importKeys,
 	"list":   listKeys,
 	"revoke": revoke,
 	"rotate": rotate,
