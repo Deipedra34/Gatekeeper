@@ -19,6 +19,7 @@ const (
 	ReasonRevoked  Reason = "revoked"
 	ReasonDisabled Reason = "disabled"
 	ReasonExpired  Reason = "expired"
+	ReasonScope    Reason = "scope" // a route or method outside its scopes
 )
 
 // Request is a key as presented, and what it's used for.
@@ -36,6 +37,10 @@ type Result struct {
 	Key    *Key
 	Reason Reason
 }
+
+// Forbidden reports whether the key itself is good but not for this
+// request: 403 rather than 401.
+func (r Result) Forbidden() bool { return r.Reason == ReasonScope }
 
 // OK reports whether the request may go on.
 func (r Result) OK() bool { return r.Reason == "" }
@@ -79,6 +84,9 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 		return Result{Key: k, Reason: ReasonExpired}
 	default:
 		return Result{Key: k, Reason: ReasonRevoked}
+	}
+	if !k.Scopes.Allows(req.Route, req.Method, v.cfg.RouteGroups) {
+		return Result{Key: k, Reason: ReasonScope}
 	}
 	return Result{Key: k}
 }
