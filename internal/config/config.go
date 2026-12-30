@@ -777,7 +777,7 @@ func (c *Config) validate() error {
 
 	// An "either" route with no API keys configured simply behaves like a
 	// "jwt" route, so keys are only mandatory for pure api_key routes.
-	if c.Auth.Enabled && usesAPIKey && len(c.Auth.APIKeys) == 0 {
+	if c.Auth.Enabled && usesAPIKey && len(c.Auth.APIKeys) == 0 && !c.ManagedKeysEnabled() {
 		return fmt.Errorf("auth.enabled is true but auth.api_keys is empty")
 	}
 	// "either" needs JWT config unless verified client certificates or
