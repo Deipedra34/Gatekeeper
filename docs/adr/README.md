@@ -21,3 +21,4 @@ format: Title, Status, Context, Decision, Consequences.
 16. [Request mirroring: fire-and-forget after the response, credentials stripped by default](0016-request-mirroring.md)
 17. [Service discovery: background sources, diffed swaps, slow start, and refusing empty results](0017-service-discovery.md)
 18. [Usage quotas: counters in the shared store, calendar-aligned periods, and fail-open by default](0018-usage-quotas.md)
+19. [Managed API keys: peppered HMAC hashes, ids in the key, and revocation by polling a version](0019-managed-api-keys.md)
