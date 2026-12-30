@@ -65,6 +65,25 @@ func (s *kvStore) Create(ctx context.Context, k *Key) error {
 }
 
 func (s *kvStore) Update(ctx context.Context, id string, fn func(*Key) error) (*Key, error) {
+	k, err := s.swap(ctx, id, fn)
+	if err != nil {
+		return nil, err
+	}
+	return k, s.bump(ctx)
+}
+
+func (s *kvStore) Touch(ctx context.Context, used map[string]time.Time) error {
+	for id, at := range used {
+		_, err := s.swap(ctx, id, func(k *Key) error { k.touch(at); return nil })
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// swap applies fn to key id's record, without moving the version on.
+func (s *kvStore) swap(ctx context.Context, id string, fn func(*Key) error) (*Key, error) {
 	for range maxCASTries {
 		old, err := s.st.Load(ctx, kvKeyPrefix+id)
 		if errors.Is(err, store.ErrNotFound) {
@@ -89,7 +108,7 @@ func (s *kvStore) Update(ctx context.Context, id string, fn func(*Key) error) (*
 			return nil, err
 		}
 		if ok {
-			return &k, s.bump(ctx)
+			return &k, nil
 		}
 	}
 	return nil, errors.New("apikeys: too many concurrent updates; try again")

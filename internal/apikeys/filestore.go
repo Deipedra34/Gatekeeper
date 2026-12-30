@@ -106,14 +106,16 @@ func (s *fileStore) save(d fileData) error {
 	return nil
 }
 
-// with returns the current data with k added or replaced, and the
+// with returns the current data with keys added or replaced, and the
 // version moved on when bump is set.
-func (s *fileStore) with(k *Key, bump bool) fileData {
-	d := fileData{Version: s.data.Version, Keys: make(map[string]*Key, len(s.data.Keys)+1)}
+func (s *fileStore) with(bump bool, keys ...*Key) fileData {
+	d := fileData{Version: s.data.Version, Keys: make(map[string]*Key, len(s.data.Keys)+len(keys))}
 	for id, old := range s.data.Keys {
 		d.Keys[id] = old
 	}
-	d.Keys[k.ID] = k
+	for _, k := range keys {
+		d.Keys[k.ID] = k
+	}
 	if bump {
 		d.Version = Version{N: d.Version.N + 1, At: s.now().UTC()}
 	}
@@ -142,14 +144,10 @@ func (s *fileStore) Create(_ context.Context, k *Key) error {
 	if _, ok := s.data.Keys[k.ID]; ok {
 		return ErrExists
 	}
-	return s.save(s.with(k.Clone(), true))
+	return s.save(s.with(true, k.Clone()))
 }
 
 func (s *fileStore) Update(_ context.Context, id string, fn func(*Key) error) (*Key, error) {
-	return s.update(id, fn, true)
-}
-
-func (s *fileStore) update(id string, fn func(*Key) error, bump bool) (*Key, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refresh(); err != nil {
@@ -163,10 +161,31 @@ func (s *fileStore) update(id string, fn func(*Key) error, bump bool) (*Key, err
 	if err := fn(k); err != nil {
 		return nil, err
 	}
-	if err := s.save(s.with(k, bump)); err != nil {
+	if err := s.save(s.with(true, k)); err != nil {
 		return nil, err
 	}
 	return k.Clone(), nil
+}
+
+// Touch writes the file once, however many keys were used.
+func (s *fileStore) Touch(_ context.Context, used map[string]time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refresh(); err != nil {
+		return err
+	}
+	var touched []*Key
+	for id, at := range used {
+		if old, ok := s.data.Keys[id]; ok {
+			k := old.Clone()
+			k.touch(at)
+			touched = append(touched, k)
+		}
+	}
+	if len(touched) == 0 {
+		return nil
+	}
+	return s.save(s.with(false, touched...))
 }
 
 func (s *fileStore) List(context.Context) ([]*Key, error) {
