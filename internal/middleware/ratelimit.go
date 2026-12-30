@@ -40,7 +40,8 @@ const apiKeyHeader = "X-API-Key"
 // A request authenticated by client certificate works the same way,
 // keyed "mtls:<identity>" with the tier its CN/OU maps to, and so does
 // one with an introspected token: "introspection:<identity_field>", with
-// the tier its tier_claim or tier_scopes give it.
+// the tier its tier_claim or tier_scopes give it, and a managed API key:
+// "owner:<owner>", with the key's tier.
 //
 // If the limiter itself errors, say because the store is briefly
 // unreachable, the request is let through anyway and a warning gets
@@ -71,11 +72,11 @@ func RateLimit(cfg config.RateLimitConfig, limiters map[string]ratelimiter.Limit
 			if cfg.Scope == "api_key" {
 				label = APIKeyFingerprint(client)
 			}
-			if id, ok := IdentityFrom(r.Context()); ok && id.Client != "" &&
-				(id.Method == config.AuthModeJWT || id.Method == config.AuthModeMTLS || id.Method == config.AuthModeIntrospection) {
-				client = id.Method + ":" + id.Client
-				label = client
-				tier = claimedTier(id.Tier, limiters)
+			if id, ok := IdentityFrom(r.Context()); ok {
+				if named, ok := id.ClientID(); ok {
+					client, label = named, named
+					tier = claimedTier(id.Tier, limiters)
+				}
 			}
 
 			limiter, ok := limiters[tier]

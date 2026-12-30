@@ -91,3 +91,25 @@ func peerAddr(r *http.Request) netip.Addr {
 	addr, _ := netip.ParseAddr(host)
 	return addr.Unmap()
 }
+
+// OwnerPrefix starts the client identity of a managed key's owner in rate
+// limits, quotas, metrics, and the admin API.
+const OwnerPrefix = "owner:"
+
+// ClientID is the client an identity stands for: "owner:<owner>" for a
+// managed key, so an owner's keys share limits and rotating one resets
+// nothing, and "jwt:", "mtls:", or "introspection:" and the id for the
+// other credentials that name a client. ok is false for an API key from
+// the config, which only has the key itself.
+func (id Identity) ClientID() (client string, ok bool) {
+	if id.Client == "" {
+		return "", false
+	}
+	switch id.Method {
+	case config.AuthModeAPIKey:
+		return OwnerPrefix + id.Client, true
+	case config.AuthModeJWT, config.AuthModeMTLS, config.AuthModeIntrospection:
+		return id.Method + ":" + id.Client, true
+	}
+	return "", false
+}
