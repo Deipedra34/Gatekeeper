@@ -188,6 +188,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, start time.Time, 
 	case pattern == "":
 		s.unmatched(rec, r)
 	default:
+		rec.identity = d.identity
 		span.SetAttributes(tracing.AttrAdminIdentity.String(d.identity))
 		s.mux.ServeHTTP(rec, r)
 	}
@@ -265,6 +266,7 @@ type statusRecorder struct {
 	status      int
 	errCode     string
 	target      string // see noteAuditTarget
+	identity    string // see adminIdentity
 	wroteHeader bool
 }
 
