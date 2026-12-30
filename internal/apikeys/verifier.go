@@ -1,0 +1,82 @@
+package apikeys
+
+import (
+	"context"
+	"crypto/hmac"
+	"net/netip"
+	"time"
+
+	"gatekeeper/internal/config"
+)
+
+// Reason says why a key was refused, for metrics and logs. The client
+// only ever learns 401, 403, or 429.
+type Reason string
+
+// Reasons, "" being a key that's fine.
+const (
+	ReasonUnknown Reason = "unknown" // malformed, no such id, or a wrong secret
+)
+
+// Request is a key as presented, and what it's used for.
+type Request struct {
+	Key    string
+	IP     netip.Addr
+	Route  string // the matched route's label
+	Method string // HTTP method
+}
+
+// Result is the verdict on a Request.
+type Result struct {
+	// Key is the key's record: set when it's fine, and when its secret
+	// was right but it's refused for another reason. Read-only.
+	Key    *Key
+	Reason Reason
+}
+
+// OK reports whether the request may go on.
+func (r Result) OK() bool { return r.Reason == "" }
+
+// Verifier checks managed keys on the request path.
+type Verifier struct {
+	cfg    config.ManagedKeysConfig
+	store  Store
+	hasher *Hasher
+	now    func() time.Time
+	// dummy stands in for the hash of a key that doesn't exist, so
+	// refusing one takes the same work as refusing a wrong secret.
+	dummy []byte
+}
+
+// NewVerifier returns a Verifier over st.
+func NewVerifier(cfg config.ManagedKeysConfig, st Store, h *Hasher) *Verifier {
+	return &Verifier{cfg: cfg, store: st, hasher: h, now: time.Now, dummy: h.Hash("", "")}
+}
+
+// Verify checks req's key: by id, then its secret in constant time. An
+// unknown id and a wrong secret go through the same steps and come back
+// the same, so neither the answer nor its timing says which it was.
+func (v *Verifier) Verify(ctx context.Context, req Request) Result {
+	now := v.now()
+	prefix, id, secret, err := Parse(req.Key)
+	if err != nil {
+		return Result{Reason: ReasonUnknown}
+	}
+	k, err := v.lookup(ctx, id)
+	if !v.secretMatches(k, prefix, id, secret, now) {
+		return Result{Reason: ReasonUnknown}
+	}
+	return Result{Key: k}
+}
+
+// secretMatches reports whether secret is k's. k is nil for an id that
+// doesn't exist, which is compared against the dummy all the same.
+func (v *Verifier) secretMatches(k *Key, prefix, id, secret string, _ time.Time) bool {
+	got := v.hasher.Hash(id, secret)
+	want := v.dummy
+	if k != nil {
+		want = k.Hash
+	}
+	match := hmac.Equal(got, want)
+	return k != nil && match && k.Prefix == prefix
+}
