@@ -63,6 +63,10 @@ type Config struct {
 	// Quotas cap the total number of requests clients may make per
 	// period. Left out, nothing is counted.
 	Quotas QuotaConfig `yaml:"quotas"`
+
+	// APIKeys adds managed API keys to auth.api_keys. Left out, only the
+	// configured keys exist.
+	APIKeys APIKeysConfig `yaml:"api_keys"`
 }
 
 // ServerConfig controls the HTTP listener Gatekeeper itself exposes.
@@ -558,6 +562,7 @@ func (c *Config) applyDefaults() {
 	c.applyMirrorDefaults()
 	c.applyDiscoveryDefaults()
 	c.Quotas.applyDefaults()
+	c.APIKeys.Managed.applyDefaults()
 
 	if c.Metrics.Path == "" {
 		c.Metrics.Path = "/metrics"
