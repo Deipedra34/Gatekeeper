@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"time"
 
 	"gatekeeper/internal/apikeys"
 	"gatekeeper/internal/config"
@@ -22,6 +23,16 @@ type KeyVerifier interface {
 // names a request's route, for the keys' scopes.
 func WithManagedKeys(v KeyVerifier, routeFor func(*http.Request) (string, bool)) AuthOption {
 	return func(o *authOptions) { o.keys, o.keyRoute = v, routeFor }
+}
+
+// KeyExpiresSoonHeader tells a client its managed key is about to
+// expire, and when (RFC 3339).
+const KeyExpiresSoonHeader = "X-Key-Expires-Soon"
+
+// WithKeyExpiryWarning sets KeyExpiresSoonHeader on responses to managed
+// keys that expire within window. 0 means never.
+func WithKeyExpiryWarning(window time.Duration) AuthOption {
+	return func(o *authOptions) { o.keyExpiryWarning = window }
 }
 
 // managedKey authenticates r by the managed key in header. tried is
@@ -44,6 +55,9 @@ func (o *authOptions) managedKey(r *http.Request, header string) (out authOutcom
 	switch {
 	case res.OK():
 		out.ok = true
+		if at := res.Key.ExpiresAt; at != nil && time.Until(*at) <= o.keyExpiryWarning {
+			out.respond = http.Header{KeyExpiresSoonHeader: {at.UTC().Format(time.RFC3339)}}
+		}
 		out.id = Identity{Method: config.AuthModeAPIKey, Client: res.Key.Owner, Tier: res.Key.Tier, KeyID: res.Key.ID}
 	case res.Forbidden():
 		out.final = true

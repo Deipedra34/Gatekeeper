@@ -58,6 +58,8 @@ type authOptions struct {
 	log          *accesscontrol.LogThrottle
 	keys         KeyVerifier
 	keyRoute     func(*http.Request) (string, bool)
+
+	keyExpiryWarning time.Duration
 }
 
 // WithAuthLog logs refused introspected tokens through t, which rate

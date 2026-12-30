@@ -275,6 +275,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 				return
 			}
 			span.End()
+			for name, values := range out.respond {
+				w.Header()[name] = values
+			}
 			for name, values := range out.forward {
 				r.Header[name] = values
 			}
@@ -301,6 +304,8 @@ type authOutcome struct {
 	// forward are the headers an introspected token's claims are
 	// forwarded in.
 	forward http.Header
+	// respond are headers for the response.
+	respond http.Header
 	// skipped marks a request let through without authenticating it (a
 	// health check on an introspection route): it's neither a success
 	// nor a failure in the auth counts.
