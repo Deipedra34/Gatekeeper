@@ -753,6 +753,9 @@ func (c *Config) validate() error {
 	if err := c.validateQuotas(); err != nil {
 		return err
 	}
+	if err := c.validateManagedKeys(); err != nil {
+		return err
+	}
 
 	usesAPIKey, usesJWT, usesEither, usesMTLS, usesIntrospection := false, false, false, false, false
 	for i, r := range c.Routes {

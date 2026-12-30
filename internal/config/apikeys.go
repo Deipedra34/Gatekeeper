@@ -1,6 +1,10 @@
 package config
 
-import "time"
+import (
+	"fmt"
+	"regexp"
+	"time"
+)
 
 // Where managed API keys are kept, for ManagedKeysConfig.Backend.
 const (
@@ -134,4 +138,62 @@ func defaultDuration(d *Duration, def time.Duration) {
 	if d.Duration == 0 {
 		d.Duration = def
 	}
+}
+
+var managedKeyPrefix = regexp.MustCompile(`^[a-z0-9]+(_[a-z0-9]+)*$`)
+
+// validateManagedKeys checks api_keys.managed.
+func (c *Config) validateManagedKeys() error {
+	m := c.APIKeys.Managed
+	if m == nil || !m.Enabled {
+		return nil
+	}
+	switch m.Backend {
+	case ManagedKeysStore:
+	case ManagedKeysFile:
+		if m.File == "" {
+			return fmt.Errorf("api_keys.managed.file is required with backend file")
+		}
+	default:
+		return fmt.Errorf("api_keys.managed.backend must be store or file, got %q", m.Backend)
+	}
+	if !managedKeyPrefix.MatchString(m.Prefix) || len(m.Prefix) > 32 {
+		return fmt.Errorf("api_keys.managed.prefix: lower-case letters and digits in parts joined by '_', at most 32 characters, got %q", m.Prefix)
+	}
+	if (m.PepperEnv == "") == (m.PepperFile == "") {
+		return fmt.Errorf("api_keys.managed: set exactly one of pepper_env and pepper_file")
+	}
+	for name, d := range map[string]Duration{
+		"cache_ttl": m.CacheTTL, "negative_cache_ttl": m.NegativeCacheTTL, "poll_interval": m.PollInterval,
+		"stale_grace": m.StaleGrace, "rotation_grace": m.RotationGrace,
+		"last_used_flush_interval": m.LastUsedFlushInterval, "failed_lookup_window": m.FailedLookupWindow,
+	} {
+		if d.Duration <= 0 {
+			return fmt.Errorf("api_keys.managed.%s must be > 0", name)
+		}
+	}
+	if m.PollInterval.Duration > 5*time.Second {
+		return fmt.Errorf("api_keys.managed.poll_interval must be at most 5s, so a revoked key stops working within seconds")
+	}
+	if m.CacheSize < 1 || m.CacheSize > 1_000_000 {
+		return fmt.Errorf("api_keys.managed.cache_size must be between 1 and 1000000")
+	}
+	if m.MaxKeysPerOwner < 0 || m.MaxFailedLookups < 0 || m.ExpiryWarning.Duration < 0 {
+		return fmt.Errorf("api_keys.managed: max_keys_per_owner, max_failed_lookups, and expiry_warning can't be negative")
+	}
+	labels := map[string]bool{}
+	for _, rt := range c.Routes {
+		labels[rt.Label()] = true
+	}
+	for name, routes := range m.RouteGroups {
+		if !quotaGroupName.MatchString(name) {
+			return fmt.Errorf("api_keys.managed.route_groups: bad group name %q", name)
+		}
+		for _, r := range routes {
+			if !labels[r] {
+				return fmt.Errorf("api_keys.managed.route_groups.%s: no route %q", name, r)
+			}
+		}
+	}
+	return nil
 }
