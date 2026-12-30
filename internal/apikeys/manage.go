@@ -1,0 +1,143 @@
+package apikeys
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"gatekeeper/internal/config"
+)
+
+// ErrInvalid wraps every complaint about what a caller asked for.
+var ErrInvalid = errors.New("invalid key")
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
+}
+
+// Spec is what a new key is made from.
+type Spec struct {
+	Name         string     `json:"name"`
+	Description  string     `json:"description"`
+	Owner        string     `json:"owner"`
+	Tier         string     `json:"tier"` // "" means default
+	Scopes       Scopes     `json:"scopes"`
+	AllowedCIDRs []string   `json:"allowed_cidrs"`
+	ExpiresAt    *time.Time `json:"expires_at"`
+}
+
+// UseConfig tells s which tiers and routes exist, for checking what new
+// and changed keys refer to. Call it whenever the live config changes.
+func (s *Service) UseConfig(cfg *config.Config) { s.live.Store(cfg) }
+
+// Create makes a new key and returns its record and the full key. That's
+// the only time the full key exists outside its holder's hands.
+func (s *Service) Create(ctx context.Context, spec Spec, by string) (*Key, string, error) {
+	now := s.now().UTC()
+	full, id, secret, err := Generate(s.cfg.Prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	k := &Key{
+		ID: id, Name: spec.Name, Description: spec.Description, Owner: spec.Owner, Tier: spec.Tier,
+		Scopes: spec.Scopes, AllowedCIDRs: spec.AllowedCIDRs, ExpiresAt: spec.ExpiresAt,
+		CreatedAt: now, CreatedBy: by, Status: StatusActive, Prefix: s.cfg.Prefix, Hash: s.hasher.Hash(id, secret),
+	}
+	if err := normalize(k, s.live.Load()); err != nil {
+		return nil, "", err
+	}
+	if err := checkExpiry(k.ExpiresAt, now); err != nil {
+		return nil, "", err
+	}
+	if err := s.store.Create(ctx, k); err != nil {
+		return nil, "", err
+	}
+	s.verifier.Purge()
+	return k, full, nil
+}
+
+// Get returns key id's record.
+func (s *Service) Get(ctx context.Context, id string) (*Key, error) {
+	if !ValidID(id) {
+		return nil, ErrNotFound
+	}
+	return s.store.Get(ctx, id)
+}
+
+// ownerPattern keeps owners safe to use in metric labels, counters, and
+// admin API paths.
+var ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`)
+
+// scopeMethods are the methods a scope can name.
+var scopeMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}
+
+// normalize puts k's settings in the form they're stored in, and checks
+// them against cfg.
+func normalize(k *Key, cfg *config.Config) error {
+	k.Name = strings.TrimSpace(k.Name)
+	if k.Name == "" || len(k.Name) > 100 {
+		return invalid("name is required, at most 100 characters")
+	}
+	if len(k.Description) > 500 {
+		return invalid("description can't be longer than 500 characters")
+	}
+	if LooksManaged(k.Name) || LooksManaged(k.Description) {
+		return invalid("name and description must not hold a key")
+	}
+	if !ownerPattern.MatchString(k.Owner) {
+		return invalid("owner is required: letters, digits, and . _ @ - (starting with a letter or digit), at most 64 characters")
+	}
+	if k.Tier == "" {
+		k.Tier = "default"
+	}
+	if _, ok := cfg.RateLimit.Tiers[k.Tier]; !ok {
+		return invalid("no tier %q in rate_limit.tiers", k.Tier)
+	}
+	for i, m := range k.Scopes.Methods {
+		m = strings.ToUpper(m)
+		if !slices.Contains(scopeMethods, m) {
+			return invalid("scopes.methods: %q is not an HTTP method", m)
+		}
+		k.Scopes.Methods[i] = m
+	}
+	for _, r := range k.Scopes.Routes {
+		if !slices.ContainsFunc(cfg.Routes, func(rt config.Route) bool { return rt.Label() == r }) {
+			return invalid("scopes.routes: no route %q", r)
+		}
+	}
+	for _, g := range k.Scopes.Groups {
+		if _, ok := cfg.APIKeys.Managed.RouteGroups[g]; !ok {
+			return invalid("scopes.groups: no group %q in api_keys.managed.route_groups", g)
+		}
+	}
+	for i, c := range k.AllowedCIDRs {
+		p, err := parseCIDR(c)
+		if err != nil {
+			return invalid("allowed_cidrs: %q is not an IP address or CIDR range", c)
+		}
+		k.AllowedCIDRs[i] = p.String()
+	}
+	return nil
+}
+
+// parseCIDR parses a range, or a single address as a range of one.
+func parseCIDR(s string) (netip.Prefix, error) {
+	if a, err := netip.ParseAddr(s); err == nil {
+		a = a.Unmap().WithZone("")
+		return netip.PrefixFrom(a, a.BitLen()), nil
+	}
+	p, err := netip.ParsePrefix(s)
+	return p.Masked(), err
+}
+
+func checkExpiry(at *time.Time, now time.Time) error {
+	if at != nil && !at.After(now) {
+		return invalid("expires_at must be in the future")
+	}
+	return nil
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"gatekeeper/internal/config"
@@ -21,6 +22,8 @@ type Service struct {
 	used     lastUsed
 	log      *log.Logger
 	now      func() time.Time
+
+	live atomic.Pointer[config.Config] // see UseConfig
 
 	seen   Version // the last version this instance saw
 	cancel context.CancelFunc
