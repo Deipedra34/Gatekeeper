@@ -350,6 +350,13 @@ type Metrics struct {
 
 	quotaHot *quotaHotCollector
 
+	// ManagedKeyAuthSuccesses and ManagedKeyAuthFailures count managed API
+	// key checks, failures by a fixed set of reasons (unknown, revoked,
+	// disabled, expired, scope, cidr, rate_limited, unavailable). Neither
+	// says which key: that's in traces, by id.
+	ManagedKeyAuthSuccesses prometheus.Counter
+	ManagedKeyAuthFailures  *prometheus.CounterVec
+
 	backends *backendCollector
 }
 
@@ -1006,6 +1013,14 @@ func New() *Metrics {
 			Name: "gatekeeper_quota_store_errors_total",
 			Help: "Total number of quota store failures, by operation (check, commit) and outcome (allowed, refused, uncounted).",
 		}, []string{"operation", "outcome"}),
+		ManagedKeyAuthSuccesses: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "gatekeeper_managed_key_auth_successes_total",
+			Help: "Total number of requests authenticated with a managed API key.",
+		}),
+		ManagedKeyAuthFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gatekeeper_managed_key_auth_failures_total",
+			Help: "Total number of API keys refused by the managed key check, by reason (unknown, revoked, disabled, expired, scope, cidr, rate_limited, unavailable).",
+		}, []string{"reason"}),
 		quotaHot: &quotaHotCollector{desc: prometheus.NewDesc("gatekeeper_quota_clients_above_threshold",
 			"Number of clients that have used at least 80% of a calendar quota period in its current window, by tier, group (\"-\" for the account-wide quota), and period.",
 			[]string{"tier", "group", "period"}, nil)},
@@ -1100,6 +1115,8 @@ func New() *Metrics {
 		m.QuotaSoftLimitWarnings,
 		m.QuotaStoreErrors,
 		m.quotaHot,
+		m.ManagedKeyAuthSuccesses,
+		m.ManagedKeyAuthFailures,
 	)
 
 	return m

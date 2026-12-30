@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gatekeeper/internal/config"
+	"gatekeeper/internal/metrics"
 	"gatekeeper/internal/ratelimiter/store"
 )
 
@@ -21,6 +22,7 @@ type Service struct {
 	hasher   *Hasher
 	verifier *Verifier
 	used     lastUsed
+	metrics  *metrics.Metrics // may be nil
 	log      *log.Logger
 	now      func() time.Time
 
@@ -44,7 +46,7 @@ func Open(cfg config.ManagedKeysConfig, st store.Store) (Store, error) {
 
 // NewService loads the pepper and starts managed keys on ks. Close stops
 // it.
-func NewService(cfg config.ManagedKeysConfig, ks Store, logger *log.Logger) (*Service, error) {
+func NewService(cfg config.ManagedKeysConfig, ks Store, m *metrics.Metrics, logger *log.Logger) (*Service, error) {
 	pepper, err := LoadPepper(&cfg)
 	if err != nil {
 		return nil, err
@@ -55,7 +57,7 @@ func NewService(cfg config.ManagedKeysConfig, ks Store, logger *log.Logger) (*Se
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		cfg: cfg, store: ks, hasher: h, verifier: NewVerifier(cfg, ks, h), log: logger, now: time.Now,
+		cfg: cfg, store: ks, hasher: h, verifier: NewVerifier(cfg, ks, h), metrics: m, log: logger, now: time.Now,
 		cancel: cancel, done: make(chan struct{}),
 	}
 	// Where this instance starts from. If the store is down, the first
@@ -76,6 +78,13 @@ func (s *Service) Config() config.ManagedKeysConfig { return s.cfg }
 // Verify checks req's key and notes when it was used.
 func (s *Service) Verify(ctx context.Context, req Request) Result {
 	r := s.verifier.Verify(ctx, req)
+	if s.metrics != nil {
+		if r.OK() {
+			s.metrics.ManagedKeyAuthSuccesses.Inc()
+		} else {
+			s.metrics.ManagedKeyAuthFailures.WithLabelValues(string(r.Reason)).Inc()
+		}
+	}
 	if r.OK() {
 		s.used.mark(r.Key.ID, s.now())
 	}
