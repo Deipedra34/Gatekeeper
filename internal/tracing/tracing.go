@@ -76,7 +76,11 @@ const (
 	AttrAuthMode   = attribute.Key("gatekeeper.auth.mode")
 	AttrAuthMethod = attribute.Key("gatekeeper.auth.method")
 	AttrAuthResult = attribute.Key("gatekeeper.auth.result")
-	// AttrAuthReason is why an introspected token was refused (inactive,
+	// AttrAuthKeyID is the id of the managed API key a request used, set
+	// only once its secret checked out. The secret is never recorded.
+	AttrAuthKeyID = attribute.Key("auth.key_id")
+	// AttrAuthReason is why a managed key (revoked, scope, ...) or an
+	// introspected token was refused (inactive,
 	// expired, insufficient_scope, endpoint_error, ...): a fixed set,
 	// never anything from the token.
 	AttrAuthReason = attribute.Key("gatekeeper.auth.reason")

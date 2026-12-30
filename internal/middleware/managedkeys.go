@@ -38,6 +38,9 @@ func (o *authOptions) managedKey(r *http.Request, header string) (out authOutcom
 	route, _ := o.keyRoute(r)
 	res := o.keys.Verify(r.Context(), apikeys.Request{Key: key, IP: peerAddr(r), Route: route, Method: r.Method})
 	out = authOutcome{method: config.AuthModeAPIKey, reason: string(res.Reason)}
+	if res.Key != nil {
+		out.keyID = res.Key.ID
+	}
 	switch {
 	case res.OK():
 		out.ok = true

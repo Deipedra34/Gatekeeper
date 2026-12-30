@@ -205,7 +205,7 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			method := config.AuthModeAPIKey
 			switch {
 			case keyTried && !presented && !certPresented:
-				return authOutcome{method: method, reason: key.reason, reject: bearerChallenge(false)}
+				return authOutcome{method: method, reason: key.reason, keyID: key.keyID, reject: bearerChallenge(false)}
 			case presented:
 				method = config.AuthModeJWT
 			case certPresented:
@@ -259,6 +259,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			if out.source != "" {
 				span.SetAttributes(tracing.AttrIntrospectionCache.String(out.source))
 			}
+			if out.keyID != "" {
+				span.SetAttributes(tracing.AttrAuthKeyID.String(out.keyID))
+			}
 			if out.reason != "" {
 				span.SetAttributes(tracing.AttrAuthReason.String(out.reason))
 			}
@@ -292,6 +295,9 @@ type authOutcome struct {
 	// reason says why an introspected token or managed key was refused,
 	// for logs and traces; never sent to the client.
 	reason string
+	// keyID is the managed key used, good or refused, once its secret
+	// checked out.
+	keyID string
 	// forward are the headers an introspected token's claims are
 	// forwarded in.
 	forward http.Header
