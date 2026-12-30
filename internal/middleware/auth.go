@@ -48,13 +48,17 @@ type Identity struct {
 	// config.AuthModeMTLS, or config.AuthModeIntrospection.
 	Method string
 	// Client is the value of the configured client id claim (JWT),
-	// certificate field (mTLS), or identity_field (introspection). Unset
-	// for API keys.
+	// certificate field (mTLS), identity_field (introspection), or a
+	// managed API key's owner. Unset for API keys from the config.
 	Client string
 	// Tier is the value of the configured tier claim (JWT and
 	// introspection) or the tier the certificate's CN/OU maps to (mTLS),
-	// or "" for none — the default tier. Unset for API keys.
+	// or a managed API key's, or "" for none — the default tier. Unset
+	// for API keys from the config.
 	Tier string
+	// KeyID is a managed API key's id, which is no secret. Unset
+	// otherwise.
+	KeyID string
 	// Scopes are an introspected token's scopes. Unset otherwise.
 	Scopes []string
 }
@@ -86,6 +90,8 @@ func withIdentity(r *http.Request, id Identity) *http.Request {
 // — and, with auth.introspection.use_in_either, a bearer token the
 // introspection endpoint vouches for. An introspection route requires
 // the latter.
+// With WithManagedKeys, an API key is a config key or a managed one.
+//
 // Whatever the route's mode — and even with auth disabled — a verified
 // client certificate's identity is attached to the request for later
 // middleware (see ClientCertificateFrom).
@@ -175,6 +181,10 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			if validAPIKey(valid, r.Header.Get(cfg.Header)) {
 				return authOutcome{id: Identity{Method: config.AuthModeAPIKey}, method: config.AuthModeAPIKey, ok: true}
 			}
+			key, keyTried := o.managedKey(r, cfg.Header)
+			if key.ok {
+				return key
+			}
 			id, presented, ok := tryJWT(r)
 			if ok {
 				return authOutcome{id: id, method: config.AuthModeJWT, ok: true}
@@ -189,8 +199,13 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 			if presented && introspect.inEither() {
 				return introspect.decide(r)
 			}
+			if key.final {
+				return key
+			}
 			method := config.AuthModeAPIKey
 			switch {
+			case keyTried && !presented && !certPresented:
+				return authOutcome{method: method, reason: key.reason, reject: bearerChallenge(false)}
 			case presented:
 				method = config.AuthModeJWT
 			case certPresented:
@@ -200,6 +215,9 @@ func Auth(cfg config.AuthConfig, modeFor func(*http.Request) string, m *metrics.
 
 		default: // config.AuthModeAPIKey
 			if !validAPIKey(valid, r.Header.Get(cfg.Header)) {
+				if out, tried := o.managedKey(r, cfg.Header); tried {
+					return out
+				}
 				return authOutcome{method: config.AuthModeAPIKey, reject: plainUnauthorized("invalid or missing API key")}
 			}
 			return authOutcome{id: Identity{Method: config.AuthModeAPIKey}, method: config.AuthModeAPIKey, ok: true}
@@ -268,8 +286,11 @@ type authOutcome struct {
 	method string
 	ok     bool
 	reject func(http.ResponseWriter) // writes the 401 (403, 429, 503); set when !ok
-	// reason says why an introspected token was refused, for logs;
-	// never sent to the client.
+	// final marks a refusal that stands on an either route even though
+	// no other credential was good: 403 or 429 rather than the 401.
+	final bool
+	// reason says why an introspected token or managed key was refused,
+	// for logs and traces; never sent to the client.
 	reason string
 	// forward are the headers an introspected token's claims are
 	// forwarded in.

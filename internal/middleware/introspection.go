@@ -56,6 +56,8 @@ type AuthOption func(*authOptions)
 type authOptions struct {
 	introspector *introspection.Introspector
 	log          *accesscontrol.LogThrottle
+	keys         KeyVerifier
+	keyRoute     func(*http.Request) (string, bool)
 }
 
 // WithAuthLog logs refused introspected tokens through t, which rate
